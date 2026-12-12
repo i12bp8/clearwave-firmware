@@ -1,6 +1,6 @@
 {
   "name": "ClearWave",
-  "version": "0.1.0-beta.1",
+  "version": "0.1.0-beta.2",
   "notes": "Experimental beta for UV-K5(8) V3. Tested in emulation only. Back up your radio and verify recovery first.",
   "build": "Receive only",
   "file": "clearwave-native.bin",

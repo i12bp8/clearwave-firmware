@@ -21,7 +21,7 @@ cp target/thumbv6m-none-eabi/release/clearwave-native target/clearwave-native-tx
 arm-none-eabi-objcopy -O binary target/clearwave-native-tx.elf target/clearwave-native-tx.bin
 "$python" tools/emulate_native.py target/clearwave-native-tx.bin target/clearwave-native-tx.elf --transmit --save target/native-screens
 cargo build --locked --offline --release -p clearwave-native --target thumbv6m-none-eabi
-cargo build --locked --offline -p clearwave-storage --example storage_screen
+env -u RUSTFLAGS cargo build --locked --offline -p clearwave-storage --example storage_screen
 elf=target/thumbv6m-none-eabi/release/clearwave-native
 out=target/clearwave-native.bin
 arm-none-eabi-objcopy -O binary "$elf" "$out"
