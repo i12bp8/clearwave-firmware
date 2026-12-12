@@ -51,6 +51,9 @@ pub enum Request {
     /// Ask the owner to remove the ClearWave or Fusion app in `slot`. The
     /// name must still match; nothing is erased before the owner presses M.
     AppRemove { slot: u8, name: [u8; 16] },
+    /// Ask the owner to remove every app left by the previous firmware. The
+    /// count Lab saw must still match.
+    AppRemoveFusion(u8),
     Write {
         offset: u16,
         session: u32,
@@ -166,6 +169,7 @@ impl Decoder {
             (0x7c13, 1) => Some(Request::AppList(p[0])),
             (0x7c14, 17) => Some(Request::AppRemove { slot: p[0], name: p[1..].try_into().ok()? }),
             (0x7c15, 1) => Some(Request::AppSlots(p[0])),
+            (0x7c16, 1) => Some(Request::AppRemoveFusion(p[0])),
             (0x051d, 9..=136) if p[3] == 1 && usize::from(p[2]) + 8 == size => {
                 let mut data = [0; MAX_READ];
                 data[..size - 8].copy_from_slice(&p[8..]);
@@ -355,6 +359,7 @@ mod tests {
         assert_eq!(feed(&mut d, &frame(0x7c13, &[7])), Some(Request::AppList(7)));
         assert_eq!(feed(&mut d, &frame(0x7c13, &[])), None);
         assert_eq!(feed(&mut d, &frame(0x7c15, &[7])), Some(Request::AppSlots(7)));
+        assert_eq!(feed(&mut d, &frame(0x7c16, &[29])), Some(Request::AppRemoveFusion(29)));
         let mut remove = vec![3];
         remove.extend_from_slice(b"Fox Hunt\0\0\0\0\0\0\0\0");
         assert_eq!(

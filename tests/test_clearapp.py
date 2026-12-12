@@ -16,7 +16,7 @@ class AppSourceTests(unittest.TestCase):
             path = create(src, "Laps")
             self.assertIn("impl App for Laps", path.read_text())
             self.assertEqual(registry(src)[2], before + [("Laps", "app_laps", "Laps")])
-            self.assertEqual(app_names(registry(src)[2])[9:13], ["Counter", "Cable import", "Lab link", "Laps"])
+            self.assertEqual(app_names(registry(src)[2])[9:13], ["Counter", "Cable import", "Laps"])
             for bad in ["Laps", "FoxHunt", "CableImport", "Countdown", "Self", "../escape", "bad name", "A"*13]:
                 with self.assertRaises(ValueError):
                     create(src, bad)

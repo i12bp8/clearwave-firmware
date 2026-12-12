@@ -1058,7 +1058,7 @@ fn activity_filters_cannot_recall_an_invisible_station() {
 
 #[test]
 fn app_codes_match_browsing_across_groups_and_wait_for_both_digits() {
-    for code in 1..=12 {
+    for code in 1..=11 {
         let mut direct = fixtures::view(&[Key::Menu, Key::Digit(5), Key::Star]);
         for digit in [0, 0, 9, 9, 1] {
             direct.press(Key::Digit(digit), CONTROLS, CHANNELS);

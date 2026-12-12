@@ -45,6 +45,17 @@ pub fn title(b: &[u8; HEADER_BYTES]) -> [u8; 16] {
     out
 }
 
+/// What the slot map reports beside the kind: the app's title, or for an
+/// unrecognised slot its first 16 raw bytes, so the owner can see what is
+/// there. Unrecognised slots are never removable, so this changes nothing
+/// that can be erased.
+pub fn label(b: &[u8; HEADER_BYTES]) -> [u8; 16] {
+    match Slot::classify(b) {
+        Slot::Other => b[..16].try_into().unwrap_or([0; 16]),
+        _ => title(b),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,6 +90,9 @@ mod tests {
             assert_eq!(title(&other), [0; 16]);
         }
         assert_eq!(kind(Slot::classify(&[0x42; 64])), kind::OTHER);
+        assert_eq!(label(&[0x42; 64]), [0x42; 16]);
+        assert_eq!(label(&[0xFF; 64]), [0; 16]);
+        assert_eq!(label(&fusion)[..3], *b"Fox");
         // A name without a terminator stops at 16 bytes.
         fusion[20..36].copy_from_slice(b"ABCDEFGHIJKLMNOP");
         assert_eq!(&title(&fusion), b"ABCDEFGHIJKLMNOP");

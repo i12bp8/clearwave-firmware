@@ -18,7 +18,7 @@ After a successful install, restart normally. Leave programming mode before usin
 
 1. Close other serial tools and connect the programming cable. Power on normally.
 2. Select **Already on ClearWave → Connect radio**. Choose the cable in the browser. The mirror starts once Lab receives a complete screen.
-3. To permit temporary tuning or review an app, open **M 5 12** and press **M** on the radio. Press **EXIT** to end control and restore tuning. Unplugging alone can leave control active until the 60-second timeout.
+3. Use **Remote** to press any key on the radio from the browser, or tune directly. No setting on the radio is needed. PTT is never available remotely. Approving an app install, the Transmit settings page and cable import respond only to the radio's own keys.
 
 Refreshing the same tab reopens a single matching authorized cable when the browser permits it. Use **Disconnect** to stop reconnecting. Refresh never resumes an installation. Keep the tab open during transfers.
 

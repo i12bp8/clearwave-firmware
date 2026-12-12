@@ -70,7 +70,6 @@ pub enum Screen {
     Install,
     Instrument,
     Cable,
-    Lab,
     About,
     Channels,
     Controls,
@@ -134,8 +133,6 @@ pub enum RadioRequest {
     InstallApp(bool),
     /// Run the installed app in this flash slot.
     LaunchApp(u8),
-    /// The owner approved (true) or kept an app the Lab asked to remove.
-    RemoveApp(bool),
 }
 
 /// Tuning steps the Controls screen offers, in units of 10 Hz.
@@ -345,8 +342,8 @@ pub const BRIGHTNESS_STEPS: usize = 10;
 
 // Global keypad codes follow display order. SDK additions append after the
 // built-ins so they never renumber a saved shortcut.
-const BUILTINS: [usize; 12] = [2, 5, 3, 6, 7, 8, 9, 0, 4, 1, 10, 11];
-const APP_COUNT: usize = NAMES.len() + 9;
+const BUILTINS: [usize; 11] = [2, 5, 3, 6, 7, 8, 9, 0, 4, 1, 10];
+const APP_COUNT: usize = NAMES.len() + 8;
 const _: () = assert!(APP_COUNT >= BUILTINS.len() && APP_COUNT <= 99);
 fn app_id(pos: usize) -> usize {
     BUILTINS.get(pos).copied().unwrap_or(pos)
@@ -379,16 +376,15 @@ fn app_name(index: usize) -> &'static [u8] {
         8 => b"APRS RX",
         9 => b"DTMF reader",
         10 => b"Cable import",
-        11 => b"Lab link",
         _ => NAMES[app_slot(index)],
     }
 }
 fn is_tool(index: usize) -> bool {
-    matches!(index, 2 | 3 | 5..=11)
+    matches!(index, 2 | 3 | 5..=10)
 }
 fn app_slot(index: usize) -> usize {
-    if index >= 12 {
-        index - 9
+    if index >= 11 {
+        index - 8
     } else if index >= 4 {
         index - 2
     } else {
@@ -424,7 +420,6 @@ pub struct Ui {
     instruments: instruments::Instruments,
     cable: u8,
     cable_at: u32,
-    lab: lab::Lab,
     app: Option<Running>,
     parked: [Option<Running>; NAMES.len()],
     now: u32,
@@ -470,7 +465,6 @@ impl Ui {
             instruments: instruments::Instruments::new(),
             cable: 0,
             cable_at: 0,
-            lab: lab::Lab::new(),
             app: None,
             parked: [const { None }; NAMES.len()],
             now: 0,
@@ -499,9 +493,6 @@ impl Ui {
         let mut dirty = self
             .keys
             .tick(now, self.screen == Screen::Radio && self.entry.len == 0);
-        if self.screen == Screen::Lab {
-            dirty |= self.lab.tick(now);
-        }
         if self.screen == Screen::Cable
             && self.cable == 1
             && now.wrapping_sub(self.cable_at) >= 60_000
@@ -634,10 +625,6 @@ impl Ui {
         } else {
             key
         };
-        if self.screen == Screen::Lab {
-            self.lab_key(key);
-            return None;
-        }
         if self.screen == Screen::Cable {
             match key {
                 Key::Exit | Key::Function => {
@@ -900,11 +887,6 @@ impl Ui {
                 self.app_index = index;
                 if let Some(app) = index.checked_sub(APP_COUNT).and_then(|i| self.installed().get(i)) {
                     return Some(RadioRequest::LaunchApp(*app));
-                }
-                if index == 11 {
-                    self.lab.close();
-                    self.screen = Screen::Lab;
-                    return None;
                 }
                 if index == 10 {
                     self.cable = 0;

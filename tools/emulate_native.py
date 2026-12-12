@@ -543,10 +543,7 @@ def check_installed_apps(args, image, shots, idle):
         return lab_replies(bytes(radio.uart_tx))
 
     assert send(0x7c13, b"\0") == [(0x7c94, bytes([0, 62, 0, 0]))]
-    # Without a Lab link the radio refuses, and nothing is written.
-    assert send(0x7c10, header) == [(0x7c90, bytes([1, 0, 0]))]
-    for key in ("menu", "5", "1", "2", "menu"):
-        radio.press(key)
+    # Lab is always linked: the offer goes straight to the review screen.
     assert send(0x7c10, header, 5_000_000) == [(0x7c90, bytes([0, 0, 0]))]
     shots["app_install"] = radio.screen()
     assert not radio.erases and not radio.programs, "wrote before approval"
@@ -570,9 +567,10 @@ def check_installed_apps(args, image, shots, idle):
     assert flash[0x107000:0x107000 + len(code)] == code
     assert send(0x7c13, b"\0") == [(0x7c94, bytes([1, 62, 0, 1]) + header[32:48])]
     shots["app_installed"] = radio.screen()
-    # Back in Apps at the Lab (Tools); the next group is Installed.
+    # Any key returns to Apps; the Installed group is the last one.
     radio.press("exit")
-    radio.press("*")
+    for _ in range(3):
+        radio.press("*")
     shots["apps_installed"] = radio.screen()
     runs = radio.cpu_symbol("CW_APP_RUNS")
     before = radio.frequency
@@ -609,7 +607,7 @@ def check_installed_apps(args, image, shots, idle):
     full[start+4096:start+4096+len(code)] = code
     radio = Radio(image, args.elf, full)
     radio.run(43_000_000)
-    for key in ("menu", "5", "7", "6"):
+    for key in ("menu", "5", "7", "5"):
         radio.press(key, after=6_000_000)
     assert radio.cpu.mem_read(runs, 1)[0] == 1, "last installed app did not launch"
     radio.press("exit", after=6_000_000)
@@ -617,8 +615,6 @@ def check_installed_apps(args, image, shots, idle):
     radio = Radio(image, args.elf, full)
     radio.run(43_000_000)
     assert send(0x7c13, bytes([62])) == [(0x7c94, bytes([64,64,62,2])+title(62)[32:48]+title(63)[32:48])]
-    for key in ("menu", "5", "1", "2", "menu"):
-        radio.press(key)
     assert send(0x7c10, title(64)) == [(0x7c90, bytes([5,0,0]))]
     assert send(0x7c10, title(63)) == [(0x7c90, bytes(3))]
     assert not radio.erases and not radio.programs
@@ -646,48 +642,53 @@ def check_installed_apps(args, image, shots, idle):
     assert send(0x7c15, bytes([63])) == [(0x7c96, bytes([63, 1]) + blank)]
     assert send(0x7c13, b"\0") == [(0x7c94, bytes([1, 62, 0, 1]) + header[32:48])]
     remove_fox = bytes([0]) + name("Fox Hunt")
-    assert send(0x7c14, remove_fox) == [(0x7c95, bytes([1, 0, 0]))], "offered without a Lab link"
-    for key in ("menu", "5", "1", "2", "menu"):
-        radio.press(key)
     for refused in (bytes([1]) + bytes(16), bytes([0]) + name("Snake"), bytes([5]) + bytes(16),
                     bytes([64]) + name("Fox Hunt")):
         assert send(0x7c14, refused) == [(0x7c95, bytes([10, 0, 0]))], refused
-    assert send(0x7c14, remove_fox) == [(0x7c95, bytes([0, 0, 0]))]
-    shots["app_remove"] = radio.screen()
-    # Busy while the owner decides.
-    assert send(0x7c14, remove_fox) == [(0x7c95, bytes([1, 0, 0]))]
-    assert send(0x7c10, header) == [(0x7c90, bytes([1, 0, 0]))]
-    radio.uart_tx.clear()
-    radio.press("exit")
-    assert lab_replies(bytes(radio.uart_tx)) == [(0x7c97, bytes([4, 0, 0]))]
-    assert not radio.erases and not radio.programs and bytes(flash) == before, "wrote without approval"
-    assert send(0x7c14, remove_fox) == [(0x7c95, bytes([0, 0, 0]))]
+    assert not radio.erases and bytes(flash) == before, "a refused request wrote"
+    # Confirmed in Lab: the radio checks the slot and title, then erases.
     radio.removable = {0x102000}
-    radio.uart_tx.clear()
-    radio.press("menu")
-    got = lab_replies(bytes(radio.uart_tx))
-    assert got == [(0x7c97, bytes([9, 0, 0]))], (got, [hex(e) for e in radio.erases])
+    got = send(0x7c14, remove_fox)
+    assert got == [(0x7c95, bytes([0, 0, 0])), (0x7c97, bytes([9, 0, 0]))], (got, [hex(e) for e in radio.erases])
     assert radio.erases == [0x102000, 0x103000], [hex(e) for e in radio.erases]
     assert flash[0x102000:0x104000] == b"\xff" * 0x2000 and not radio.programs
     assert bytes(flash[0x104000:]) == before[0x104000:], "touched another slot"
     shots["app_removed"] = radio.screen()
     assert send(0x7c13, b"\0") == [(0x7c94, bytes([1, 63, 0, 1]) + header[32:48])]
-    # Any key returns to Apps; the ClearWave app goes the same way.
-    radio.press("exit")
-    radio.press("exit")
-    radio.press("exit")
-    for key in ("menu", "5", "1", "2", "menu"):
-        radio.press(key)
-    assert send(0x7c14, bytes([2]) + header[32:48]) == [(0x7c95, bytes([0, 0, 0]))]
-    radio.uart_tx.clear()
-    radio.press("menu")
-    got = lab_replies(bytes(radio.uart_tx))
-    assert got == [(0x7c97, bytes([9, 0, 0]))], (got, [hex(e) for e in radio.erases])
+    # A ClearWave app goes the same way.
+    got = send(0x7c14, bytes([2]) + header[32:48])
+    assert got == [(0x7c95, bytes([0, 0, 0])), (0x7c97, bytes([9, 0, 0]))], (got, [hex(e) for e in radio.erases])
     assert flash[0x106000:0x108000] == b"\xff" * 0x2000
     assert flash[0x104000:0x104010] == b"\x00" * 16, "unrecognised slot changed"
     assert send(0x7c13, b"\0") == [(0x7c94, bytes([0, 63, 0, 0]))]
     assert not radio.violations, radio.violations
-    print("App removal with keypad approval, name check and unrecognised slot protection passed.")
+    # Unrecognised slots report their first bytes in the slot map.
+    assert send(0x7c15, bytes([1])) [0][1][2:19] == bytes([3]) + b"\x00" * 16
+    print("App removal from Lab with slot and name checks and unrecognised slot protection passed.")
+
+    # All previous-firmware apps at once: the count must match, and only FAP1
+    # slots are erased.
+    flash = fixture()
+    for slot in (0, 5, 9):
+        app = bytearray(b"FAP1" + bytes(60))
+        app[20:24] = f"A{slot}".encode().ljust(4, b"\0")
+        flash[0x102000 + slot * 0x2000:0x102000 + slot * 0x2000 + 64] = app
+    flash[0x104000:0x104010] = b"\x5a" * 16
+    flash[0x106000:0x106040] = header
+    before = bytes(flash)
+    radio = Radio(image, args.elf, flash)
+    radio.run(43_000_000)
+    assert send(0x7c15, bytes([1]))[0][1][2:19] == bytes([3]) + b"\x5a" * 16
+    assert send(0x7c16, bytes([2])) == [(0x7c95, bytes([10, 0, 0]))], "stale count accepted"
+    assert bytes(flash) == before and not radio.erases
+    radio.removable = {0x102000, 0x10C000, 0x114000}
+    got = send(0x7c16, bytes([3]), 8_000_000)
+    assert got == [(0x7c95, bytes([0, 0, 0])), (0x7c97, bytes([9, 3, 0]))], got
+    assert sorted(radio.erases) == [0x102000, 0x103000, 0x10C000, 0x10D000, 0x114000, 0x115000], [hex(e) for e in radio.erases]
+    assert flash[0x104000:0x104010] == b"\x5a" * 16 and flash[0x106000:0x106040] == header
+    assert send(0x7c13, b"\0") == [(0x7c94, bytes([1, 63, 0, 1]) + header[32:48])]
+    assert not radio.violations, radio.violations
+    print("Removing all previous-firmware apps with a count check passed.")
 
 
 def check_receive_tools(args, image, shots, idle):
@@ -756,24 +757,40 @@ def check_receive_tools(args, image, shots, idle):
         link.serial_send(b"\xab\xcd" + struct.pack("<H", len(body)-2) + packet + b"\xdc\xba")
         link.run(wait)
         return bytes(b ^ mask[i%16] for i,b in enumerate(link.uart_tx[4:-4]))
-    # Lab can temporarily tune RX only after local consent.
+    # Lab is always linked: it tunes reception, and remote keys work like the
+    # keypad, except on screens only the owner's hand may operate.
     tune = struct.pack("<BI11x", 4, 14565000)
-    original = link.frequency
-    chirp(0x7c01, tune)
-    assert link.frequency == original
-    for key in ("menu", "5", "1", "2"):
-        link.press(key)
-    chirp(0x7c01, tune)
-    assert link.frequency == original
-    link.press("menu")
     chirp(0x7c01, tune, 5_000_000)
     assert link.frequency == 14565000
-    shots["lab_link"] = link.screen()
     chirp(0x7c01, struct.pack("<BBH", 5, 0, 3) + b"Field tally ", 5_000_000)
     assert link.frequency == 14565000 and not link.edit_writes, "retired tool command changed state"
-    link.press("f")
-    chirp(0x7c01, tune)
-    assert link.frequency == original and not link.edit_writes
+    def remote(code, wait=2_000_000):
+        chirp(0x7c01, struct.pack("<BB14x", 6, code), wait)
+    home = link.screen()
+    remote(0)                       # M: the menu opens as from the keypad
+    assert link.screen() != home
+    shots["remote_menu"] = link.screen()
+    remote(1)                       # EXIT
+    assert link.screen() == home
+    for code in (0, 4 + 5):         # M 5: Apps
+        remote(code)
+    apps_screen = link.screen()
+    assert apps_screen != home
+    remote(1)
+    remote(1)
+    # Transmit settings (M then its launcher number) ignore remote keys.
+    link.press("menu")
+    for _ in range(7):
+        link.press("down")
+    link.press("menu")
+    transmit_page = link.screen()
+    shots["remote_blocked_transmit"] = transmit_page
+    remote(2)                       # Up: ignored
+    remote(1)                       # EXIT: ignored
+    assert link.screen() == transmit_page, "remote key reached the Transmit page"
+    link.press("exit")
+    link.press("exit")
+    assert not link.edit_writes
     session = bytes.fromhex("6a395764")
     block = bytearray(link.flash[:128])
     struct.pack_into("<I", block, 0, 14552500)

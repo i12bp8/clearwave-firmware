@@ -36,7 +36,6 @@ You can try the keypad, menus and display without a cable.
 | Channels | `✱` | Browse memories and switch between stations |
 | Spectrum | `M 5 01` | Freeze a sweep and tune to a peak |
 | Last heard | `M 5 03` | Revisit a recent detection |
-| Radio Lab | `M 5 12` | Approve browser control or review an app |
 
 [Keypad reference](docs/front-panel.md) · [Scanning guide](docs/scanning.md) · [Build an app](docs/apps.md)
 

@@ -104,7 +104,7 @@ pub struct Install {
 pub mod status {
     /// Shown on the radio, waiting for the owner.
     pub const WAITING: u8 = 0;
-    /// The Lab link is not open, the radio is locked or busy.
+    /// The radio is locked, busy, or on a screen only its own keys may use.
     pub const REFUSED: u8 = 1;
     pub const BAD_HEADER: u8 = 2;
     /// Approved and erased: send data from offset 0.
@@ -124,7 +124,7 @@ pub mod status {
 /// The slot map: kind and title of `slot` (message 0x7c96).
 pub fn describe(storage: &mut Flash, slot: u8) -> (u8, [u8; 16]) {
     storage.with_flash(|flash| match read_header(flash, slot) {
-        Some(b) => (slots::kind(Slot::classify(&b)), slots::title(&b)),
+        Some(b) => (slots::kind(Slot::classify(&b)), slots::label(&b)),
         None => (slots::kind::UNREADABLE, [0; 16]),
     })
 }
@@ -139,6 +139,37 @@ pub fn removable(storage: &mut Flash, slot: u8, name: &[u8; 16]) -> Option<bool>
         let b = read_header(flash, slot)?;
         let kind = Slot::classify(&b);
         (slots::removable(kind) && slots::title(&b) == *name).then_some(kind == Slot::Fusion)
+    })
+}
+
+/// Apps left by the previous firmware (Fusion `FAP1` headers).
+pub fn fusion_count(storage: &mut Flash) -> u8 {
+    storage.with_flash(|flash| {
+        (0..SLOTS)
+            .filter(|&slot| read_header(flash, slot).is_some_and(|b| Slot::classify(&b) == Slot::Fusion))
+            .count() as u8
+    })
+}
+
+/// Erase every previous-firmware app after the owner approved them together.
+/// Each slot is checked again right before its erase; the first failure stops
+/// the run and is never retried. Returns the status and how many were removed.
+pub fn remove_fusion(storage: &mut Flash) -> (u8, u8) {
+    storage.with_flash(|flash| {
+        let mut removed = 0;
+        for slot in 0..SLOTS {
+            if !read_header(flash, slot).is_some_and(|b| Slot::classify(&b) == Slot::Fusion) {
+                continue;
+            }
+            let base = slot_base(slot);
+            if !flash.erase(base) || !flash.erase(base + CODE_OFFSET)
+                || read_header(flash, slot) != Some([0xFF; HEADER_BYTES])
+            {
+                return (status::WRITE_FAILED, removed);
+            }
+            removed += 1;
+        }
+        (status::REMOVED, removed)
     })
 }
 

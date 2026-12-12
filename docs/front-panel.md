@@ -32,13 +32,13 @@ Know the code? Type both digits from any group. For example, **M 5 1 0** opens C
 | --- | --- |
 | Radio | **01** Spectrum · **02** FM radio · **03** Last heard · **04** Fox Hunt |
 | Decode | **05** CW reader · **06** APRS RX · **07** DTMF reader |
-| Tools | **08** Stopwatch · **09** Countdown · **10** Counter · **11** Cable import · **12** Lab link |
+| Tools | **08** Stopwatch · **09** Countdown · **10** Counter · **11** Cable import |
 
 **Fox Hunt** plots the last 60 strength readings and tracks the peak. **CW reader** listens for a 700 Hz Morse tone. Set 6–30 words per minute with the arrows. **APRS RX** shows the sender and beginning of a valid 1200-baud packet. **DTMF reader** shows received keypad tones. In all four, **M** pauses or resumes and **✱** resets the reading. The browser has a signal slider for Fox Hunt. Decoding needs receiver audio.
 
 **Cable import** opens a confirmation screen. Opening the app alone never enables writes. This experimental channel import needs a current backup and a separate hardware preflight. It can leave a partly updated channel list if interrupted. The browser cannot connect to a radio from this page.
 
-**Lab link** lets the connected browser step through stations, switch A/B and tune a receive frequency. Open **M 5 12** and press **M** locally to allow control. **EXIT** or 60 seconds without a valid command restores both tuning positions. Disconnecting the cable alone does not immediately cancel the session. Viewing the screen needs no control permission. See [the app guide](apps.md) for scripts and installable apps.
+**Radio Lab** works whenever a radio running ClearWave is connected; there is no app to open first. Its **Remote** keypad presses any key except PTT, and tuning changes stay like keypad tuning. Approving an app install, the Transmit settings page and cable import respond only to the radio's own keys. See [the app guide](apps.md) for scripts and installable apps.
 
 ## How settings work
 

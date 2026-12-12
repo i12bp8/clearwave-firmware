@@ -15,7 +15,7 @@ IMPORT = "Cable import"
 
 def app_names(entries):
     stopwatch, counter, countdown, *extra = [entry[2] for entry in entries]
-    return RADIO_APPS + DECODERS + [stopwatch, countdown, counter, IMPORT, "Lab link"] + extra
+    return RADIO_APPS + DECODERS + [stopwatch, countdown, counter, IMPORT] + extra
 
 
 TEMPLATE = '''// SPDX-License-Identifier: Apache-2.0

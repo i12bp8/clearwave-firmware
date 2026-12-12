@@ -485,7 +485,6 @@ mod app {
                 | RadioRequest::DeleteChannel
                 | RadioRequest::FmRadio(_)
                 | RadioRequest::InstallApp(_)
-                | RadioRequest::RemoveApp(_)
                 | RadioRequest::LaunchApp(_) => {}
             }
         }
@@ -552,8 +551,6 @@ mod app {
         // the owner approves it on the keypad.
         let mut capacity = 0;
         let mut install: Option<crate::installed::Install> = None;
-        // A removal the Lab asked for: slot and title, waiting for the owner.
-        let mut removal: Option<(u8, [u8; 16])> = None;
         if let Some(storage) = radio.storage.as_mut() {
             capacity = ui.refresh_installed(|apps| crate::installed::scan(storage, apps));
         }
@@ -614,7 +611,8 @@ mod app {
         let mut drawn_at = 0u32;
         // Remote reception is temporary. Never leave a remotely tuned VFO
         // selected for local transmission or for a journal save.
-        let mut lab_origin = None;
+        // A key pressed in Radio Lab, handled like the keypad on the next pass.
+        let mut remote_key: Option<clearwave_ui::Key> = None;
 
         loop {
             let now = board::millis();
@@ -632,8 +630,11 @@ mod app {
                 let mut lab_request = None;
                 while let Some(byte) = port.byte() {
                     match decoder.push(byte) {
-                        Some(Request::Lab(data)) if ui.lab_linked() && !import_started => {
-                            lab_request = ui.lab_command(&data);
+                        Some(Request::Lab(data)) if !import_started => {
+                            match ui.remote_key(&data) {
+                                Some(key) => remote_key = Some(key),
+                                None => lab_request = ui.lab_command(&data),
+                            }
                             dirty = true;
                             last_input = now;
                             break;
@@ -671,27 +672,56 @@ mod app {
                             port.send(&out[..n]);
                         }
                         Some(Request::AppRemove { slot, name }) => {
+                            // Lab asked and its user confirmed there: the radio
+                            // checks the slot still holds that exact app, then
+                            // erases it. Never retried.
                             use crate::installed::status;
-                            let reply = if !ui.lab_linked() || import_started || install.is_some() || removal.is_some() {
+                            let reply = if !ui.lab_linked() || import_started || install.is_some() {
                                 status::REFUSED
+                            } else if crate::installed::removable(storage, slot, &name).is_none() {
+                                status::NOT_FOUND
                             } else {
-                                match crate::installed::removable(storage, slot, &name) {
-                                    None => status::NOT_FOUND,
-                                    Some(fusion) if ui.remove_offer(name, fusion) => {
-                                        removal = Some((slot, name));
-                                        dirty = true;
-                                        last_input = now;
-                                        status::WAITING
-                                    }
-                                    Some(_) => status::REFUSED,
-                                }
+                                status::WAITING
                             };
                             let n = encode(0x7c95, &[reply, 0, 0], &mut out);
                             port.send(&out[..n]);
+                            if reply == status::WAITING {
+                                let code = crate::installed::remove(storage, slot, &name);
+                                capacity = ui.refresh_installed(|apps| crate::installed::scan(storage, apps));
+                                let n = encode(0x7c97, &[code, 0, 0], &mut out);
+                                port.send(&out[..n]);
+                                dirty = true;
+                            }
+                        }
+                        Some(Request::AppRemoveFusion(count)) => {
+                            // Every app left by the previous firmware, after the
+                            // Lab user confirmed the count shown there.
+                            use crate::installed::status;
+                            let found = crate::installed::fusion_count(storage);
+                            let reply = if !ui.lab_linked() || import_started || install.is_some() {
+                                status::REFUSED
+                            } else if found == 0 || found != count {
+                                status::NOT_FOUND
+                            } else {
+                                status::WAITING
+                            };
+                            let n = encode(0x7c95, &[reply, 0, 0], &mut out);
+                            port.send(&out[..n]);
+                            if reply == status::WAITING {
+                                // Up to 128 sector erases: say so on the radio.
+                                let frame = unsafe { &mut *core::ptr::addr_of_mut!(CW_FRAME) };
+                                ui.render_message(frame, b"Apps", b"Removing...");
+                                display.present(frame.pages());
+                                let (code, removed) = crate::installed::remove_fusion(storage);
+                                capacity = ui.refresh_installed(|apps| crate::installed::scan(storage, apps));
+                                let n = encode(0x7c97, &[code, removed, 0], &mut out);
+                                port.send(&out[..n]);
+                                dirty = true;
+                            }
                         }
                         Some(Request::AppBegin(raw)) => {
                             use crate::installed::{Install, status};
-                            let reply = if !ui.lab_linked() || import_started || install.is_some() || removal.is_some() {
+                            let reply = if !ui.lab_linked() || import_started || install.is_some() {
                                 status::REFUSED
                             } else {
                                 match Install::offer(raw) {
@@ -805,7 +835,8 @@ mod app {
                     }
                 }
                 if let Some(request) = lab_request {
-                    lab_origin.get_or_insert((radio.active, radio.vfo));
+                    // Remote tuning is kept like keypad tuning.
+                    save_due = true;
                     radio.apply(request, None);
                     rx = Some(radio.tune(radio.active, now));
                     poll_at = now;
@@ -814,19 +845,6 @@ mod app {
             // Leaving the review screen abandons an install that was not finished.
             if install.is_some() && ui.screen() != Screen::Install {
                 install = None;
-            }
-            if removal.is_some() && ui.screen() != Screen::Install {
-                removal = None;
-            }
-            if !ui.lab_linked()
-                && ui.screen() != Screen::Install
-                && let Some((active, vfo)) = lab_origin.take()
-            {
-                radio.active = active;
-                radio.vfo = vfo;
-                rx = Some(radio.tune(active, now));
-                poll_at = now;
-                dirty = true;
             }
             if !ui.cable_open() {
                 uploading = false;
@@ -984,10 +1002,15 @@ mod app {
             }
             #[cfg(feature = "transmit")]
             let press = press.filter(|_| tx_view.is_none());
+            #[cfg(feature = "transmit")]
+            if tx_view.is_some() {
+                remote_key = None;
+            }
             // Saver: any key, a signal, a menu, a scan or watch keeps everything
             // awake. A key that wakes the screen does nothing else.
             let busy = ui.ptt_mode() == clearwave_ui::ptt::Mode::Voice
                 || button.is_some()
+                || remote_key.is_some()
                 || ui.screen() != Screen::Radio
                 || ui.scanning()
                 || ui.display_settings().dual_watch_layout
@@ -1034,10 +1057,15 @@ mod app {
             // The key that woke the screen is ignored until it is released.
             swallow = (swallow || woke_screen) && button.is_some();
             let press = press.filter(|_| !swallow && !woke_screen);
-            if let Some(key) = press.and_then(to_key) {
+            // Checked again here: the screen may have changed since it arrived.
+            let remote = remote_key.take().filter(|_| !ui.remote_blocked());
+            if remote.is_some() {
+                last_input = now;
+            }
+            if let Some(key) = press.and_then(to_key).or(remote) {
                 save_due = true;
                 ui.set_center(radio.vfo[radio.active].frequency_10hz);
-                let was_instrument = matches!(ui.screen(), Screen::Instrument | Screen::Lab);
+                let was_instrument = ui.screen() == Screen::Instrument;
                 let was_scope = ui.screen() == Screen::Spectrum;
                 let old_probe = ui.spectrum_probe();
                 let watch = ui.display_settings().dual_watch_layout;
@@ -1081,25 +1109,6 @@ mod app {
                     if let Some(port) = serial.as_mut() {
                         let mut out = [0u8; clearwave_ui::serial::MAX_READ + 16];
                         let n = clearwave_ui::serial::encode(0x7c91, &[code, 0, 0], &mut out);
-                        port.send(&out[..n]);
-                    }
-                }
-                if let Some(RadioRequest::RemoveApp(yes)) = request {
-                    use crate::installed::status;
-                    let code = match (removal.take(), radio.storage.as_mut()) {
-                        (Some((slot, name)), Some(storage)) if yes => {
-                            let code = crate::installed::remove(storage, slot, &name);
-                            capacity = ui.refresh_installed(|apps| crate::installed::scan(storage, apps));
-                            code
-                        }
-                        _ => status::DECLINED,
-                    };
-                    if yes {
-                        ui.install_finished(code == status::REMOVED);
-                    }
-                    if let Some(port) = serial.as_mut() {
-                        let mut out = [0u8; clearwave_ui::serial::MAX_READ + 16];
-                        let n = clearwave_ui::serial::encode(0x7c97, &[code, 0, 0], &mut out);
                         port.send(&out[..n]);
                     }
                 }
@@ -1237,7 +1246,7 @@ mod app {
                 } else if rx.is_some()
                     && ((was_scope && ui.screen() != Screen::Spectrum)
                         || was_instrument
-                            != matches!(ui.screen(), Screen::Instrument | Screen::Lab)
+                            != (ui.screen() == Screen::Instrument)
                         || restore
                         || retune
                         || ranks != new_ranks
@@ -1310,7 +1319,7 @@ mod app {
                     dirty |= ui.fox_sample(receiver.strength);
                     if receiver.open
                         && level > 0
-                        && !matches!(ui.screen(), Screen::Instrument | Screen::Lab)
+                        && ui.screen() != Screen::Instrument
                     {
                         let side = &radio.vfo[receiver.side];
                         ui.observe(side.frequency_10hz, side.channel, receiver.bars);
@@ -1328,7 +1337,7 @@ mod app {
                             save_due = true;
                             dirty = true;
                         }
-                    } else if !matches!(ui.screen(), Screen::Instrument | Screen::Lab)
+                    } else if ui.screen() != Screen::Instrument
                         && ui.display_settings().dual_watch_layout
                         && !receiver.open
                         && now.wrapping_sub(receiver.since) >= 250
@@ -1352,7 +1361,6 @@ mod app {
             }
             // Batch unattended activity. Never erase a sector per hit or per step.
             if !import_started
-                && lab_origin.is_none()
                 && (save_due || (history_changed && now.wrapping_sub(saved_at) >= 1_800_000))
                 && now.wrapping_sub(last_input) >= SAVE_IDLE_MS
                 && rx.is_some()
