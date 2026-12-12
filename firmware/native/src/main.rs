@@ -918,9 +918,11 @@ mod app {
                     poll_at = now;
                 }
             }
-            // Leaving the review screen abandons an install that was not finished.
-            if install.is_some() && ui.screen() != Screen::Install {
+            // An install that stalled, was cancelled with EXIT or left its
+            // screen is abandoned. Its header was never written.
+            if install.is_some() && (ui.screen() != Screen::Install || !ui.installing()) {
                 install = None;
+                dirty = true;
             }
             if !ui.cable_open() {
                 uploading = false;

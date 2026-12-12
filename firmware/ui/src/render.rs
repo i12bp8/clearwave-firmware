@@ -919,37 +919,43 @@ fn draw_install(ui: &Ui, frame: &mut Framebuffer) {
     use super::installed::{Action, Stage};
     let Some(offer) = ui.installed.offer else { return };
     let name = &offer.name[..offer.name.iter().position(|&c| c == 0).unwrap_or(16)];
-    let version = &offer.version[..offer.version.iter().position(|&c| c == 0).unwrap_or(8)];
-    header(frame, if offer.action == Action::Update { b"Update app" } else { b"Install app" });
-    centered(frame, Font::Ui, 13, name);
-    let mut line = Line::new();
-    if !version.is_empty() {
-        line.push(b"v");
-        line.push(version);
-        line.push(b"  ");
-    }
-    line.push(decimal(offer.bytes).as_slice());
-    line.push(b" bytes");
-    centered(frame, Font::Tiny, 25, line.as_slice());
+    let update = offer.action == Action::Update;
+    let title: &[u8] = match offer.stage {
+        Stage::Finished(true) if update => b"Updated",
+        Stage::Finished(true) => b"Installed",
+        Stage::Finished(false) => b"Not installed",
+        _ if update => b"Updating",
+        _ => b"Installing",
+    };
+    header(frame, title);
+    centered(frame, Font::Ui, 15, name);
     match offer.stage {
-        Stage::Review => {
-            centered(frame, Font::Tiny, 36, b"APPS RUN WITH FULL ACCESS");
-            centered(frame, Font::Tiny, 43, b"INSTALL ONLY APPS YOU TRUST");
-            centered(frame, Font::Tiny, 57, b"M INSTALL    EXIT CANCEL");
-        }
-        Stage::Receiving { done, total } => {
-            let width = (116 * done.min(total) / total.max(1)) as usize;
-            frame.fill(6, 38, 116, 1, true);
-            frame.fill(6, 36, width, 5, true);
-            centered(frame, Font::Tiny, 57, b"INSTALLING  KEEP CABLE IN");
+        Stage::Review | Stage::Receiving { .. } => {
+            let (done, total) = match offer.stage {
+                Stage::Receiving { done, total } => (done, total.max(1)),
+                _ => (0, 1),
+            };
+            // A rounded track with a filled bar, and the percentage under it.
+            let percent = (100 * done.min(total) / total) as usize;
+            pill(frame, 10, 33, 108, 9, true);
+            pill(frame, 11, 34, 106, 7, false);
+            let width = 104 * percent / 100;
+            if width >= 4 {
+                pill(frame, 12, 35, width, 5, true);
+            }
+            let mut line = Line::new();
+            line.push(decimal(percent as u32).as_slice());
+            line.push(b"%");
+            centered(frame, Font::Tiny, 46, line.as_slice());
+            centered(frame, Font::Tiny, 57, b"KEEP THE CABLE CONNECTED");
         }
         Stage::Finished(true) => {
-            centered(frame, Font::Ui, 36, b"Installed");
-            centered(frame, Font::Tiny, 57, b"ANY KEY  APPS");
+            centered(frame, Font::Tiny, 37, b"FIND IT UNDER APPS");
+            centered(frame, Font::Tiny, 46, b"INSTALLED GROUP");
         }
         Stage::Finished(false) => {
-            centered(frame, Font::Ui, 36, b"Not installed");
-            centered(frame, Font::Tiny, 57, b"NOTHING ELSE CHANGED");
+            centered(frame, Font::Tiny, 37, b"NOTHING WAS CHANGED");
+            centered(frame, Font::Tiny, 46, b"TRY AGAIN FROM RADIO LAB");
         }
     }
 }

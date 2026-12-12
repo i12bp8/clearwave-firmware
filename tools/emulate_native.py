@@ -564,10 +564,11 @@ def check_installed_apps(args, image, shots, idle):
     assert flash[0x107000:0x107000 + len(code)] == code
     assert send(0x7c13, b"\0") == [(0x7c94, bytes([1, 62, 0, 1]) + header[32:48])]
     shots["app_installed"] = radio.screen()
-    # Any key returns to Apps; the Installed group is the last one.
+    # The result returns to the screen the radio was on; open the Installed
+    # group, the last one in Apps.
     radio.press("exit")
-    for _ in range(3):
-        radio.press("*")
+    for key in ("menu", "5", "*", "*", "*"):
+        radio.press(key)
     shots["apps_installed"] = radio.screen()
     runs = radio.cpu_symbol("CW_APP_RUNS")
     before = radio.frequency
@@ -617,6 +618,34 @@ def check_installed_apps(args, image, shots, idle):
     assert send(0x7c10, title(63)) == [(0x7c90, bytes(3)), (0x7c91, bytes([3,0,0]))]
     assert radio.erases == [0x180000, 0x181000] and not radio.programs, [hex(e) for e in radio.erases]
     print("App install confirmed in Lab, Fusion slot protection, launch, tuning and CRC refusal passed.")
+
+    # A stalled install gives up on its own, a resent block is accepted without
+    # a second write, and EXIT cancels. The header is never written.
+    flash = fixture()
+    radio = Radio(image, args.elf, flash)
+    radio.run(43_000_000)
+    def wait(seconds):
+        start = radio.ticks
+        while (radio.ticks - start) * 50e-6 < seconds:
+            radio.run(1_000_000)
+    assert send(0x7c10, header, 5_000_000) == [(0x7c90, bytes(3)), (0x7c91, bytes([3, 0, 0]))]
+    wait(7.5)
+    assert send(0x7c13, b"\0") == [(0x7c94, bytes([0, 64, 0, 0]))]
+    assert flash[0x102000:0x102040] == b"\xff" * 64, "a stalled install left a header"
+    assert send(0x7c10, header, 5_000_000) == [(0x7c90, bytes(3)), (0x7c91, bytes([3, 0, 0]))], "radio stayed busy"
+    first = struct.pack("<HBB", 0, 128, 0) + stream[:128]
+    assert send(0x7c11, first, 2_000_000) == [(0x7c92, bytes([3]) + struct.pack("<H", 128))]
+    programs = len(radio.programs)
+    assert send(0x7c11, first, 2_000_000) == [(0x7c92, bytes([3]) + struct.pack("<H", 128))], "resent block refused"
+    assert len(radio.programs) == programs, "a resent block was written twice"
+    shots["app_installing"] = radio.screen()
+    radio.press("exit")
+    assert send(0x7c11, struct.pack("<HBB", 128, 128, 0) + stream[128:256], 2_000_000) == [], "data accepted after EXIT"
+    assert flash[0x102000:0x102040] == b"\xff" * 64, "a cancelled install left a header"
+    wait(2)
+    assert send(0x7c10, header, 5_000_000)[0] == (0x7c90, bytes(3)), "radio stayed busy after EXIT"
+    assert not radio.violations, radio.violations
+    print("A stalled install gives up, a resent block is not rewritten and EXIT cancels; no header is left.")
 
     # Removal: the slot map names each app, only the owner's M erases, and
     # unrecognised data is never offered.

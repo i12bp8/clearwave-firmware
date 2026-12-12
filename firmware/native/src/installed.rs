@@ -311,6 +311,11 @@ impl Install {
         let Some(slot) = self.slot else {
             return false;
         };
+        // A block Lab sent again because its acknowledgement was lost: it is
+        // already in flash, so accept it without writing anything.
+        if offset < self.next && offset + bytes.len() as u32 == self.next {
+            return true;
+        }
         if offset != self.next || offset + bytes.len() as u32 > self.total() {
             return false;
         }

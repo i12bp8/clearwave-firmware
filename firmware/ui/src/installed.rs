@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Installed apps: the list the host reports, and the install review the
-//! owner must approve on the keypad before anything is written.
+//! Installed apps: the list the host reports, and the progress of an install
+//! Radio Lab confirmed. A stalled install gives up after five seconds; EXIT
+//! cancels it. Either way the slot stays blank, since the header goes last.
 use super::{Key, RadioRequest, Screen, Ui};
 
 pub const MAX_INSTALLED: usize = clearwave_core::app::SLOTS as usize;
@@ -22,7 +23,6 @@ pub(super) enum Action {
 #[derive(Clone, Copy)]
 pub(super) struct Offer {
     pub name: [u8; 16],
-    pub version: [u8; 8],
     pub bytes: u32,
     pub action: Action,
     pub stage: Stage,
@@ -34,11 +34,21 @@ pub(super) struct Installed {
     pub first: usize,
     pub labels: [[u8; 16]; 3],
     pub offer: Option<Offer>,
+    /// The screen to return to after an install, and when it last moved.
+    pub back: Screen,
+    pub at: u32,
 }
+
+/// No data for this long abandons an install.
+pub const STALL_MS: u32 = 5_000;
+/// The result stays on screen this long.
+const RESULT_MS: u32 = 1_500;
 
 impl Installed {
     pub const fn new() -> Self {
         Self {
+            back: Screen::Apps,
+            at: 0,
             apps: [0; MAX_INSTALLED],
             first: 0,
             labels: [[0; 16]; 3],
@@ -97,17 +107,20 @@ impl Ui {
 
     /// A linked Lab offers an app. Shows the review screen; nothing is written
     /// until the owner presses M. Returns false when the radio cannot accept now.
-    pub fn install_offer(&mut self, name: [u8; 16], version: [u8; 8], bytes: u32, update: bool) -> bool {
+    pub fn install_offer(&mut self, name: [u8; 16], _version: [u8; 8], bytes: u32, update: bool) -> bool {
         if !self.lab_linked() || self.locked() {
             return false;
         }
         self.installed.offer = Some(super::installed::Offer {
             name,
-            version,
             bytes,
             action: if update { Action::Update } else { Action::Install },
             stage: Stage::Review,
         });
+        if self.screen != Screen::Install {
+            self.installed.back = self.screen;
+        }
+        self.installed.at = self.now;
         self.screen = Screen::Install;
         true
     }
@@ -117,11 +130,31 @@ impl Ui {
         if let Some(o) = self.installed.offer.as_mut() {
             o.stage = Stage::Receiving { done, total };
         }
+        self.installed.at = self.now;
     }
 
     pub fn install_finished(&mut self, ok: bool) {
         if let Some(o) = self.installed.offer.as_mut() {
             o.stage = Stage::Finished(ok);
+        }
+        self.installed.at = self.now;
+    }
+
+    /// Called every tick: give up on a stalled install, and leave the result
+    /// screen on its own. Returns true when the screen changed.
+    pub(super) fn install_tick(&mut self, now: u32) -> bool {
+        let elapsed = now.wrapping_sub(self.installed.at);
+        match self.installed.offer.map(|o| o.stage) {
+            Some(Stage::Receiving { .. }) if elapsed >= STALL_MS => {
+                self.install_finished(false);
+                true
+            }
+            Some(Stage::Finished(_)) if self.screen == Screen::Install && elapsed >= RESULT_MS => {
+                self.installed.offer = None;
+                self.screen = self.installed.back;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -150,12 +183,44 @@ impl Ui {
                 self.screen = Screen::Apps;
                 Some(RadioRequest::InstallApp(false))
             }
+            // EXIT stops an install in progress; the slot stays blank.
+            (Stage::Receiving { .. }, Key::Exit) => {
+                self.install_finished(false);
+                None
+            }
             (Stage::Finished(_), _) => {
                 self.installed.offer = None;
-                self.screen = Screen::Apps;
+                self.screen = self.installed.back;
                 None
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stalled_or_cancelled_install_gives_up_and_the_result_leaves_on_its_own() {
+        let mut ui = Ui::new(Default::default());
+        ui.screen = Screen::Channels;
+        assert!(ui.install_offer(*b"Meter\0\0\0\0\0\0\0\0\0\0\0", [0; 8], 100, false));
+        ui.install_progress(0, 100);
+        ui.tick(1_000);
+        ui.install_progress(50, 100);
+        assert!(ui.installing());
+        ui.tick(1_000 + STALL_MS - 1);
+        assert!(ui.installing(), "gave up while data was still arriving");
+        ui.tick(1_000 + STALL_MS);
+        assert!(!ui.installing() && ui.install_done(), "a stalled install kept waiting");
+        ui.tick(1_000 + STALL_MS + RESULT_MS);
+        assert_eq!(ui.screen, Screen::Channels, "did not return to the previous screen");
+        // EXIT on the radio cancels a transfer in progress.
+        assert!(ui.install_offer(*b"Meter\0\0\0\0\0\0\0\0\0\0\0", [0; 8], 100, false));
+        ui.install_progress(10, 100);
+        assert_eq!(ui.install_key(Key::Exit), None);
+        assert!(!ui.installing() && ui.install_done());
     }
 }

@@ -493,6 +493,7 @@ impl Ui {
         let mut dirty = self
             .keys
             .tick(now, self.screen == Screen::Radio && self.entry.len == 0);
+        dirty |= self.install_tick(now);
         if self.screen == Screen::Cable
             && self.cable == 1
             && now.wrapping_sub(self.cable_at) >= 60_000

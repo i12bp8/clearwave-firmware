@@ -38,7 +38,7 @@ Installable apps stay on the radio after a restart and appear under Apps → Ins
 ### Install from Radio Lab
 
 1. Connect the radio in [Radio Lab](https://i12bp8.github.io/clearwave-site/lab/#apps) and open **Apps**.
-2. Choose **Install** and confirm in Lab. Tick *Don't ask again* to skip the question on this computer. Lab checks the download against its catalog, and the radio shows progress while it installs.
+2. Choose **Install** and confirm in Lab. Tick *Don't ask again* to skip the question on this computer. Lab checks the download against its catalog, and the radio shows progress while it installs. If the transfer stops, the radio gives up after five seconds and EXIT cancels at any time; the app is only added once every byte has arrived and verified, so nothing half-installed can launch. The result screen returns to where you were on its own.
 
 **Capacity** is up to 64 installed apps, separate from the built-in tools. Lab reads the actual count and available space from the radio. Each package has a 64-byte header, up to 4,092 bytes of code and up to 4,000 bytes of assets. Protected or unrecognized headers reduce the number of usable slots. At capacity you can still update a matching title.
 
