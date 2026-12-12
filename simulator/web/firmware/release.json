@@ -1,21 +1,21 @@
 {
   "name": "ClearWave",
-  "version": "0.1.0-beta.5",
+  "version": "0.1.0-beta.6",
   "notes": "Experimental beta for UV-K5(8) V3. Tested in emulation only. Back up your radio and verify recovery first.",
   "build": "Receive only",
   "file": "clearwave-native.bin",
-  "size": 104968,
-  "sha256": "d357d6ffbe3326c24ee758b3d0c56eec6ba4e357275a8f321d6255f6a7e160d1",
+  "size": 105044,
+  "sha256": "e5c2db1d5742dca2b30b50542faf25f732563a5aca44c1bd1270fb522ad1ee33",
   "pages": 411,
-  "padding": 248,
+  "padding": 172,
   "last_address": "0x0801C2FF",
   "transmit": {
     "build": "Transmit",
     "file": "clearwave-native-tx.bin",
-    "size": 119228,
-    "sha256": "a5fc2c634008c1a220bc513376b4eaacd0623ee74f6a20a330479c4d8a7b17aa",
+    "size": 119072,
+    "sha256": "5b91260aa6b5eac6bf3ad9553674b38851c4d71578305a4b00bd272488f42af2",
     "pages": 466,
-    "padding": 68,
+    "padding": 224,
     "last_address": "0x0801F9FF"
   }
 }
