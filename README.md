@@ -15,6 +15,16 @@
   <sub><a href="https://i12bp8.github.io/clearwave-site/docs.html">Guide</a> &nbsp; · &nbsp; <a href="https://i12bp8.github.io/clearwave-site/lab/">Radio Lab</a> &nbsp; · &nbsp; <a href="https://github.com/i12bp8/clearwave-apps">Apps</a> &nbsp; · &nbsp; <a href="https://github.com/i12bp8/clearwave-firmware/releases">Beta downloads</a></sub>
 </p>
 
+> [!CAUTION]
+> **Only transmit where your licence allows it.** You alone are responsible for every
+> transmission made with this firmware. Transmit only on the frequencies, power levels
+> and modes that your amateur radio licence, or a licence-free service such as PMR446,
+> permits in your country. Unlocking bands, raising power or changing band profiles
+> does not make a transmission legal. Unlicensed transmission can interfere with
+> emergency, aviation and maritime services and can lead to fines or confiscation of
+> equipment. When in doubt, stay on the receive-only build. See the
+> [transmit guide](https://github.com/i12bp8/clearwave-firmware/blob/main/docs/transmit.md).
+
 ## Take it for a spin
 
 Open the simulator and press **✱ 2 1 M** to tune to Lookout. Press **M 4** to
