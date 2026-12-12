@@ -327,7 +327,7 @@ impl Simulator {
             ) => self.ui.edit_result(false),
             // The simulator has no FM receiver; the screen still works.
             // The simulator has no flash slots: installed apps run on a radio.
-            Some(RadioRequest::InstallApp(_) | RadioRequest::LaunchApp(_)) => {}
+            Some(RadioRequest::InstallApp(_) | RadioRequest::RemoveApp(_) | RadioRequest::LaunchApp(_)) => {}
             Some(RadioRequest::FmRadio(_)) => {}
             Some(RadioRequest::SelectBank(bank)) => {
                 self.catalog = SampleChannels(bank);

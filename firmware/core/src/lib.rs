@@ -9,6 +9,7 @@ pub mod repeater;
 pub mod serial;
 pub mod saver;
 pub mod app;
+pub mod slots;
 
 /// NUL-terminated ASCII frequency, zero-filled after the terminator.
 #[repr(C)]

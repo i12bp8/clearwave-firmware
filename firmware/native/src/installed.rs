@@ -16,7 +16,7 @@ use clearwave_ui::app::{
     self, ASSET_OFFSET, Api, CODE_BASE, CODE_OFFSET, HEADER_BYTES, Header, SLOTS, STORE_BYTES,
     STORE_OFFSET, Slot, key, slot_base,
 };
-use clearwave_ui::{Framebuffer, MAX_INSTALLED, Modulation};
+use clearwave_ui::{Framebuffer, MAX_INSTALLED, Modulation, slots};
 
 use crate::board::{self, AudioTap};
 use crate::flash::SpiFlash;
@@ -115,6 +115,50 @@ pub mod status {
     pub const WRITE_FAILED: u8 = 6;
     pub const INSTALLED: u8 = 7;
     pub const VERIFY_FAILED: u8 = 8;
+    /// Removal (0x7c95 and 0x7c97): the app's slot is blank again.
+    pub const REMOVED: u8 = 9;
+    /// The slot no longer holds a removable app with that name.
+    pub const NOT_FOUND: u8 = 10;
+}
+
+/// The slot map: kind and title of `slot` (message 0x7c96).
+pub fn describe(storage: &mut Flash, slot: u8) -> (u8, [u8; 16]) {
+    storage.with_flash(|flash| match read_header(flash, slot) {
+        Some(b) => (slots::kind(Slot::classify(&b)), slots::title(&b)),
+        None => (slots::kind::UNREADABLE, [0; 16]),
+    })
+}
+
+/// `Some(fusion)` when `slot` holds a ClearWave or Fusion app with this
+/// title; unrecognised and blank slots are never offered for removal.
+pub fn removable(storage: &mut Flash, slot: u8, name: &[u8; 16]) -> Option<bool> {
+    if slot >= SLOTS {
+        return None;
+    }
+    storage.with_flash(|flash| {
+        let b = read_header(flash, slot)?;
+        let kind = Slot::classify(&b);
+        (slots::removable(kind) && slots::title(&b) == *name).then_some(kind == Slot::Fusion)
+    })
+}
+
+/// Erase an app the owner approved on the keypad. The header is checked
+/// again first, then the header sector is erased before the code sector,
+/// so an interrupted removal leaves a slot that never launches. Never retried.
+pub fn remove(storage: &mut Flash, slot: u8, name: &[u8; 16]) -> u8 {
+    if removable(storage, slot, name).is_none() {
+        return status::NOT_FOUND;
+    }
+    let base = slot_base(slot);
+    storage.with_flash(|flash| {
+        if !flash.erase(base) || !flash.erase(base + CODE_OFFSET) {
+            return status::WRITE_FAILED;
+        }
+        match read_header(flash, slot) {
+            Some(b) if b == [0xFF; HEADER_BYTES] => status::REMOVED,
+            _ => status::WRITE_FAILED,
+        }
+    })
 }
 
 impl Install {

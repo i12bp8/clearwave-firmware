@@ -39,7 +39,7 @@ pub use transmit::{TIMEOUTS_S, TxAllowed, TxPlan};
 mod render;
 mod scan;
 
-pub use clearwave_core::{app, bandplan, ptt, repeater, saver, serial, tones, txpower};
+pub use clearwave_core::{app, bandplan, ptt, repeater, saver, serial, slots, tones, txpower};
 pub use framebuffer::{FRAME_BYTES, Framebuffer, HEIGHT, WIDTH};
 pub use power::battery_percent;
 
@@ -134,6 +134,8 @@ pub enum RadioRequest {
     InstallApp(bool),
     /// Run the installed app in this flash slot.
     LaunchApp(u8),
+    /// The owner approved (true) or kept an app the Lab asked to remove.
+    RemoveApp(bool),
 }
 
 /// Tuning steps the Controls screen offers, in units of 10 Hz.

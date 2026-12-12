@@ -485,6 +485,7 @@ mod app {
                 | RadioRequest::DeleteChannel
                 | RadioRequest::FmRadio(_)
                 | RadioRequest::InstallApp(_)
+                | RadioRequest::RemoveApp(_)
                 | RadioRequest::LaunchApp(_) => {}
             }
         }
@@ -551,6 +552,8 @@ mod app {
         // the owner approves it on the keypad.
         let mut capacity = 0;
         let mut install: Option<crate::installed::Install> = None;
+        // A removal the Lab asked for: slot and title, waiting for the owner.
+        let mut removal: Option<(u8, [u8; 16])> = None;
         if let Some(storage) = radio.storage.as_mut() {
             capacity = ui.refresh_installed(|apps| crate::installed::scan(storage, apps));
         }
@@ -652,9 +655,43 @@ mod app {
                             let n = encode(0x7c94, &data[..len], &mut out);
                             port.send(&out[..n]);
                         }
+                        Some(Request::AppSlots(first)) if !ui.installing() => {
+                            // Read-only: kind and title of up to seven slots.
+                            let mut data = [0u8; 2 + 7 * 17];
+                            data[0] = first;
+                            let mut len = 2;
+                            for slot in first..first.saturating_add(7).min(clearwave_ui::app::SLOTS) {
+                                let (kind, name) = crate::installed::describe(storage, slot);
+                                data[len] = kind;
+                                data[len + 1..len + 17].copy_from_slice(&name);
+                                len += 17;
+                                data[1] += 1;
+                            }
+                            let n = encode(0x7c96, &data[..len], &mut out);
+                            port.send(&out[..n]);
+                        }
+                        Some(Request::AppRemove { slot, name }) => {
+                            use crate::installed::status;
+                            let reply = if !ui.lab_linked() || import_started || install.is_some() || removal.is_some() {
+                                status::REFUSED
+                            } else {
+                                match crate::installed::removable(storage, slot, &name) {
+                                    None => status::NOT_FOUND,
+                                    Some(fusion) if ui.remove_offer(name, fusion) => {
+                                        removal = Some((slot, name));
+                                        dirty = true;
+                                        last_input = now;
+                                        status::WAITING
+                                    }
+                                    Some(_) => status::REFUSED,
+                                }
+                            };
+                            let n = encode(0x7c95, &[reply, 0, 0], &mut out);
+                            port.send(&out[..n]);
+                        }
                         Some(Request::AppBegin(raw)) => {
                             use crate::installed::{Install, status};
-                            let reply = if !ui.lab_linked() || import_started || install.is_some() {
+                            let reply = if !ui.lab_linked() || import_started || install.is_some() || removal.is_some() {
                                 status::REFUSED
                             } else {
                                 match Install::offer(raw) {
@@ -777,6 +814,9 @@ mod app {
             // Leaving the review screen abandons an install that was not finished.
             if install.is_some() && ui.screen() != Screen::Install {
                 install = None;
+            }
+            if removal.is_some() && ui.screen() != Screen::Install {
+                removal = None;
             }
             if !ui.lab_linked()
                 && ui.screen() != Screen::Install
@@ -1041,6 +1081,25 @@ mod app {
                     if let Some(port) = serial.as_mut() {
                         let mut out = [0u8; clearwave_ui::serial::MAX_READ + 16];
                         let n = clearwave_ui::serial::encode(0x7c91, &[code, 0, 0], &mut out);
+                        port.send(&out[..n]);
+                    }
+                }
+                if let Some(RadioRequest::RemoveApp(yes)) = request {
+                    use crate::installed::status;
+                    let code = match (removal.take(), radio.storage.as_mut()) {
+                        (Some((slot, name)), Some(storage)) if yes => {
+                            let code = crate::installed::remove(storage, slot, &name);
+                            capacity = ui.refresh_installed(|apps| crate::installed::scan(storage, apps));
+                            code
+                        }
+                        _ => status::DECLINED,
+                    };
+                    if yes {
+                        ui.install_finished(code == status::REMOVED);
+                    }
+                    if let Some(port) = serial.as_mut() {
+                        let mut out = [0u8; clearwave_ui::serial::MAX_READ + 16];
+                        let n = clearwave_ui::serial::encode(0x7c97, &[code, 0, 0], &mut out);
                         port.send(&out[..n]);
                     }
                 }

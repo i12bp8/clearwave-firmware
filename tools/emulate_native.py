@@ -96,6 +96,7 @@ class Radio:
         self.reads = set()
         self.write_enabled = False
         self.erases = []
+        self.removable = set()
         self.programs = []
         self.edit_writes = []  # sectors touched by channel edits
         self.af_samples = []
@@ -217,7 +218,10 @@ class Radio:
         banks = (0,) + tuple(0xC0000 + 0x10000 * i for i in range(4))
         channel_area = any(b <= sector < b + 0x9000 for b in banks)
         app_area = APP_AREA[0] <= sector < APP_AREA[1]
-        if app_area and self.flash[sector & ~0x1FFF:(sector & ~0x1FFF) + 4] == b"FAP1":
+        # A Fusion app is never written; only the slot a test approved for
+        # removal on the keypad may be erased.
+        if (app_area and self.flash[sector & ~0x1FFF:(sector & ~0x1FFF) + 4] == b"FAP1"
+                and not (op == 0x20 and sector & ~0x1FFF in self.removable)):
             self.violations.append(f"flash write over a Fusion app at {address:#x}")
             return
         if sector not in JOURNAL + STAGING and not channel_area and not app_area:
@@ -619,6 +623,71 @@ def check_installed_apps(args, image, shots, idle):
     assert send(0x7c10, title(63)) == [(0x7c90, bytes(3))]
     assert not radio.erases and not radio.programs
     print("App install with keypad approval, Fusion slot protection, launch, tuning and CRC refusal passed.")
+
+    # Removal: the slot map names each app, only the owner's M erases, and
+    # unrecognised data is never offered.
+    def name(s):
+        return s.encode().ljust(16, b"\0")
+    fox = bytearray(b"FAP1" + bytes(60))
+    fox[20:28] = b"Fox Hunt"
+    fox = bytes(fox)
+    flash = fixture()
+    flash[0x102000:0x102040] = fox
+    flash[0x103000:0x103010] = b"\x11" * 16
+    flash[0x104000:0x104010] = b"\x00" * 16
+    flash[0x106000:0x106040] = header
+    flash[0x107000:0x107000 + len(code)] = code
+    before = bytes(flash)
+    radio = Radio(image, args.elf, flash)
+    radio.run(43_000_000)
+    blank = bytes([0]) + bytes(16)
+    assert send(0x7c15, b"\0") == [(0x7c96, bytes([0, 7, 2]) + name("Fox Hunt") + bytes([3]) + bytes(16)
+                                     + bytes([1]) + header[32:48] + blank * 4)]
+    assert send(0x7c15, bytes([63])) == [(0x7c96, bytes([63, 1]) + blank)]
+    assert send(0x7c13, b"\0") == [(0x7c94, bytes([1, 62, 0, 1]) + header[32:48])]
+    remove_fox = bytes([0]) + name("Fox Hunt")
+    assert send(0x7c14, remove_fox) == [(0x7c95, bytes([1, 0, 0]))], "offered without a Lab link"
+    for key in ("menu", "5", "1", "2", "menu"):
+        radio.press(key)
+    for refused in (bytes([1]) + bytes(16), bytes([0]) + name("Snake"), bytes([5]) + bytes(16),
+                    bytes([64]) + name("Fox Hunt")):
+        assert send(0x7c14, refused) == [(0x7c95, bytes([10, 0, 0]))], refused
+    assert send(0x7c14, remove_fox) == [(0x7c95, bytes([0, 0, 0]))]
+    shots["app_remove"] = radio.screen()
+    # Busy while the owner decides.
+    assert send(0x7c14, remove_fox) == [(0x7c95, bytes([1, 0, 0]))]
+    assert send(0x7c10, header) == [(0x7c90, bytes([1, 0, 0]))]
+    radio.uart_tx.clear()
+    radio.press("exit")
+    assert lab_replies(bytes(radio.uart_tx)) == [(0x7c97, bytes([4, 0, 0]))]
+    assert not radio.erases and not radio.programs and bytes(flash) == before, "wrote without approval"
+    assert send(0x7c14, remove_fox) == [(0x7c95, bytes([0, 0, 0]))]
+    radio.removable = {0x102000}
+    radio.uart_tx.clear()
+    radio.press("menu")
+    got = lab_replies(bytes(radio.uart_tx))
+    assert got == [(0x7c97, bytes([9, 0, 0]))], (got, [hex(e) for e in radio.erases])
+    assert radio.erases == [0x102000, 0x103000], [hex(e) for e in radio.erases]
+    assert flash[0x102000:0x104000] == b"\xff" * 0x2000 and not radio.programs
+    assert bytes(flash[0x104000:]) == before[0x104000:], "touched another slot"
+    shots["app_removed"] = radio.screen()
+    assert send(0x7c13, b"\0") == [(0x7c94, bytes([1, 63, 0, 1]) + header[32:48])]
+    # Any key returns to Apps; the ClearWave app goes the same way.
+    radio.press("exit")
+    radio.press("exit")
+    radio.press("exit")
+    for key in ("menu", "5", "1", "2", "menu"):
+        radio.press(key)
+    assert send(0x7c14, bytes([2]) + header[32:48]) == [(0x7c95, bytes([0, 0, 0]))]
+    radio.uart_tx.clear()
+    radio.press("menu")
+    got = lab_replies(bytes(radio.uart_tx))
+    assert got == [(0x7c97, bytes([9, 0, 0]))], (got, [hex(e) for e in radio.erases])
+    assert flash[0x106000:0x108000] == b"\xff" * 0x2000
+    assert flash[0x104000:0x104010] == b"\x00" * 16, "unrecognised slot changed"
+    assert send(0x7c13, b"\0") == [(0x7c94, bytes([0, 63, 0, 0]))]
+    assert not radio.violations, radio.violations
+    print("App removal with keypad approval, name check and unrecognised slot protection passed.")
 
 
 def check_receive_tools(args, image, shots, idle):

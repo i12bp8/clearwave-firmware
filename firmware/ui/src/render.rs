@@ -917,11 +917,32 @@ fn draw_launcher(ui: &Ui, frame: &mut Framebuffer) {
 
 /// The install review: what is being installed, the trust warning, and progress.
 fn draw_install(ui: &Ui, frame: &mut Framebuffer) {
-    use super::installed::Stage;
+    use super::installed::{Action, Stage};
     let Some(offer) = ui.installed.offer else { return };
     let name = &offer.name[..offer.name.iter().position(|&c| c == 0).unwrap_or(16)];
     let version = &offer.version[..offer.version.iter().position(|&c| c == 0).unwrap_or(8)];
-    header(frame, if offer.update { b"Update app" } else { b"Install app" });
+    if let Action::Remove { fusion } = offer.action {
+        header(frame, b"Remove app");
+        centered(frame, Font::Ui, 13, name);
+        centered(frame, Font::Tiny, 25, if fusion { b"FROM PREVIOUS FIRMWARE" } else { b"CLEARWAVE APP" });
+        match offer.stage {
+            Stage::Finished(true) => {
+                centered(frame, Font::Ui, 36, b"Removed");
+                centered(frame, Font::Tiny, 57, b"ANY KEY  APPS");
+            }
+            Stage::Finished(false) => {
+                centered(frame, Font::Ui, 36, b"Not removed");
+                centered(frame, Font::Tiny, 57, b"ANY KEY  APPS");
+            }
+            _ => {
+                centered(frame, Font::Tiny, 36, b"ERASES THE APP AND");
+                centered(frame, Font::Tiny, 43, b"ITS SETTINGS FOR GOOD");
+                centered(frame, Font::Tiny, 57, b"M REMOVE    EXIT KEEP");
+            }
+        }
+        return;
+    }
+    header(frame, if offer.action == Action::Update { b"Update app" } else { b"Install app" });
     centered(frame, Font::Ui, 13, name);
     let mut line = Line::new();
     if !version.is_empty() {

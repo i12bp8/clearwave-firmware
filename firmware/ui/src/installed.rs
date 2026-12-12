@@ -12,13 +12,21 @@ pub(super) enum Stage {
     Finished(bool),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    Install,
+    /// Replaces an installed app with the same name.
+    Update,
+    /// Erases a ClearWave app, or a Fusion app when `fusion` is set.
+    Remove { fusion: bool },
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Offer {
     pub name: [u8; 16],
     pub version: [u8; 8],
     pub bytes: u32,
-    /// True when it replaces an installed app with the same name.
-    pub update: bool,
+    pub action: Action,
     pub stage: Stage,
 }
 
@@ -99,7 +107,24 @@ impl Ui {
             name,
             version,
             bytes,
-            update,
+            action: if update { Action::Update } else { Action::Install },
+            stage: Stage::Review,
+        });
+        self.screen = Screen::Install;
+        true
+    }
+
+    /// A linked Lab asks to remove an app. Shows the review screen; nothing
+    /// is erased until the owner presses M.
+    pub fn remove_offer(&mut self, name: [u8; 16], fusion: bool) -> bool {
+        if !self.lab_linked() || self.locked() {
+            return false;
+        }
+        self.installed.offer = Some(Offer {
+            name,
+            version: [0; 8],
+            bytes: 0,
+            action: Action::Remove { fusion },
             stage: Stage::Review,
         });
         self.screen = Screen::Install;
@@ -125,7 +150,15 @@ impl Ui {
 
     pub(super) fn install_key(&mut self, key: Key) -> Option<RadioRequest> {
         let offer = self.installed.offer?;
+        let remove = matches!(offer.action, Action::Remove { .. });
         match (offer.stage, key) {
+            // The main loop erases the slot and reports the result.
+            (Stage::Review, Key::Menu) if remove => Some(RadioRequest::RemoveApp(true)),
+            (Stage::Review, Key::Exit | Key::Function) if remove => {
+                self.installed.offer = None;
+                self.screen = Screen::Lab;
+                Some(RadioRequest::RemoveApp(false))
+            }
             (Stage::Review, Key::Menu) => {
                 self.installed.offer = Some(Offer {
                     stage: Stage::Receiving { done: 0, total: offer.bytes },
@@ -141,9 +174,47 @@ impl Ui {
             (Stage::Finished(_), _) => {
                 self.installed.offer = None;
                 self.screen = Screen::Apps;
+                // A removal shortens the list: start again at the top.
+                if remove {
+                    self.app_index = super::app_id(0);
+                }
                 None
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linked() -> Ui {
+        let mut ui = Ui::new(Default::default());
+        ui.screen = Screen::Lab;
+        ui.lab_key(Key::Menu);
+        ui
+    }
+
+    #[test]
+    fn removal_needs_the_lab_link_and_the_owner() {
+        let name = *b"Fox Hunt\0\0\0\0\0\0\0\0";
+        let mut ui = Ui::new(Default::default());
+        assert!(!ui.remove_offer(name, true), "offered without a Lab link");
+        let mut ui2 = linked();
+        assert!(ui2.remove_offer(name, true));
+        assert_eq!(ui2.screen, Screen::Install);
+        // Other keys do nothing; EXIT keeps the app and returns to the Lab.
+        assert_eq!(ui2.install_key(Key::Up), None);
+        assert_eq!(ui2.install_key(Key::Exit), Some(RadioRequest::RemoveApp(false)));
+        assert_eq!(ui2.screen, Screen::Lab);
+        assert!(ui2.installed.offer.is_none());
+        ui = linked();
+        assert!(ui.remove_offer(name, false));
+        assert_eq!(ui.install_key(Key::Menu), Some(RadioRequest::RemoveApp(true)));
+        assert!(!ui.installing(), "a removal never accepts install data");
+        ui.install_finished(true);
+        assert_eq!(ui.install_key(Key::Exit), None);
+        assert_eq!(ui.screen, Screen::Apps);
     }
 }

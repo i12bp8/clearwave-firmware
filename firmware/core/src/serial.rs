@@ -46,6 +46,11 @@ pub enum Request {
     AppEnd,
     /// Read up to seven installed titles starting at this index.
     AppList(u8),
+    /// Read the kind and title of up to seven slots starting at this slot.
+    AppSlots(u8),
+    /// Ask the owner to remove the ClearWave or Fusion app in `slot`. The
+    /// name must still match; nothing is erased before the owner presses M.
+    AppRemove { slot: u8, name: [u8; 16] },
     Write {
         offset: u16,
         session: u32,
@@ -159,6 +164,8 @@ impl Decoder {
             }
             (0x7c12, 0) => Some(Request::AppEnd),
             (0x7c13, 1) => Some(Request::AppList(p[0])),
+            (0x7c14, 17) => Some(Request::AppRemove { slot: p[0], name: p[1..].try_into().ok()? }),
+            (0x7c15, 1) => Some(Request::AppSlots(p[0])),
             (0x051d, 9..=136) if p[3] == 1 && usize::from(p[2]) + 8 == size => {
                 let mut data = [0; MAX_READ];
                 data[..size - 8].copy_from_slice(&p[8..]);
@@ -347,6 +354,14 @@ mod tests {
         assert_eq!(feed(&mut d, &frame(0x7c12, &[])), Some(Request::AppEnd));
         assert_eq!(feed(&mut d, &frame(0x7c13, &[7])), Some(Request::AppList(7)));
         assert_eq!(feed(&mut d, &frame(0x7c13, &[])), None);
+        assert_eq!(feed(&mut d, &frame(0x7c15, &[7])), Some(Request::AppSlots(7)));
+        let mut remove = vec![3];
+        remove.extend_from_slice(b"Fox Hunt\0\0\0\0\0\0\0\0");
+        assert_eq!(
+            feed(&mut d, &frame(0x7c14, &remove)),
+            Some(Request::AppRemove { slot: 3, name: *b"Fox Hunt\0\0\0\0\0\0\0\0" })
+        );
+        assert_eq!(feed(&mut d, &frame(0x7c14, &remove[..16])), None);
         // An odd chunk arrives padded by one byte, as the Lab's encoder sends it.
         let odd = [0, 0, 3, 0, 1, 2, 3];
         let mut body = vec![0x11, 0x7c];
