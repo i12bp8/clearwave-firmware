@@ -1,0 +1,9 @@
+/.reference/
+/backups/
+/build/
+/target/
+__pycache__/
+/radio-apps/target/
+/.venv/
+/simulator/web/apps/
+/simulator/web/screens/

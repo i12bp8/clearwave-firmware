@@ -1,0 +1,22 @@
+[package]
+name = "clearwave-native"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "ClearWave native firmware for the PY32F071 UV-K5 V3 family"
+
+[[bin]]
+name = "clearwave-native"
+path = "src/main.rs"
+bench = false
+
+[dependencies]
+clearwave-ui = { path = "../ui" }
+clearwave-storage = { path = "../storage" }
+
+[features]
+# Builds the transmitter driver. Off by default: the default image is
+# receive-only. A transmit image needs the owner's separate authorization,
+# a dummy load and a legal band before it is installed (HARDWARE_SAFETY.md).
+transmit = []

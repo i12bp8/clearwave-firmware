@@ -1,0 +1,10 @@
+[package]
+name = "clearwave-storage"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Read-only decoding of the Fusion v7.0.0 SPI flash layout for ClearWave"
+
+[dependencies]
+clearwave-ui = { path = "../ui" }

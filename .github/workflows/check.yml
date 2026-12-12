@@ -1,0 +1,49 @@
+name: Firmware checks
+on: [pull_request, push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: i12bp8/clearwave-apps
+          ref: 03c3b19fcafcccf46a51998d214d123644e91a52
+          path: app-fixtures
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y binutils-arm-none-eabi
+          rustup toolchain install 1.92.0 --profile minimal --target thumbv6m-none-eabi,wasm32-unknown-unknown
+          python3 -m venv .venv
+          .venv/bin/pip install unicorn==2.1.4 pyelftools==0.32
+          source .venv/bin/activate
+          cargo test --locked --offline --workspace --exclude clearwave-native
+          python3 -m unittest discover -s tests
+          bash app-fixtures/tools/build_apps.sh
+          mkdir -p simulator/web/apps
+          cp app-fixtures/simulator/web/apps/signal-meter.cwa simulator/web/apps/
+          bash tools/build_native.sh
+      - name: Compare release assets with the reviewed manifest
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          release = json.loads(pathlib.Path("simulator/web/firmware/release.json").read_text())
+          for item in (release, release["transmit"]):
+              data = (pathlib.Path("target") / item["file"]).read_bytes()
+              assert len(data) == item["size"] and hashlib.sha256(data).hexdigest() == item["sha256"]
+          PY
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: reviewed-firmware
+          path: |
+            target/clearwave-native.bin
+            target/clearwave-native-tx.bin
+            simulator/web/firmware/release.json
