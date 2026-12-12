@@ -3,8 +3,8 @@
 //! remote key presses. Lab never sends addresses or executable code here.
 //!
 //! A remote key is handled exactly like a press on the keypad, except where
-//! the owner's own hand is the safeguard: the install review (only a
-//! physical M writes an app), the Transmit settings page
+//! the owner's own hand is the safeguard or work is in progress: an install
+//! while it is being written, the Transmit settings page
 //! (band, power, limits and PTT mode change only on the radio), and cable
 //! import approval. There is no remote PTT.
 use super::{Key, RadioRequest, Screen, Ui};
@@ -38,7 +38,8 @@ impl Ui {
 
     /// Screens that only the physical keypad may operate.
     pub fn remote_blocked(&self) -> bool {
-        matches!(self.screen, Screen::Install | Screen::Transmit | Screen::Cable)
+        matches!(self.screen, Screen::Transmit | Screen::Cable)
+            || (self.screen == Screen::Install && !self.install_done())
     }
 
     /// A remote key press, or None when the record is not one or this screen

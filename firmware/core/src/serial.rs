@@ -48,6 +48,14 @@ pub enum Request {
     AppList(u8),
     /// Read the kind and title of up to seven slots starting at this slot.
     AppSlots(u8),
+    /// Free every slot that is not a ClearWave app: previous-firmware apps
+    /// and unrecognised data. Both counts Lab showed must still match.
+    AppFree { fusion: u8, other: u8 },
+    /// Read 128 bytes of one app slot at an offset (read-only).
+    AppRead { slot: u8, offset: u16 },
+    /// Radio Lab asks for a faster line while it streams the screen: 0 is
+    /// 38400, 1 is 115200, 2 is 230400 baud.
+    LinkSpeed(u8),
     /// Ask the owner to remove the ClearWave or Fusion app in `slot`. The
     /// name must still match; nothing is erased before the owner presses M.
     AppRemove { slot: u8, name: [u8; 16] },
@@ -170,6 +178,9 @@ impl Decoder {
             (0x7c14, 17) => Some(Request::AppRemove { slot: p[0], name: p[1..].try_into().ok()? }),
             (0x7c15, 1) => Some(Request::AppSlots(p[0])),
             (0x7c16, 1) => Some(Request::AppRemoveFusion(p[0])),
+            (0x7c17, 1) if p[0] <= 2 => Some(Request::LinkSpeed(p[0])),
+            (0x7c18, 2) => Some(Request::AppFree { fusion: p[0], other: p[1] }),
+            (0x7c19, 3) => Some(Request::AppRead { slot: p[0], offset: u16::from_le_bytes([p[1], p[2]]) }),
             (0x051d, 9..=136) if p[3] == 1 && usize::from(p[2]) + 8 == size => {
                 let mut data = [0; MAX_READ];
                 data[..size - 8].copy_from_slice(&p[8..]);
@@ -360,6 +371,10 @@ mod tests {
         assert_eq!(feed(&mut d, &frame(0x7c13, &[])), None);
         assert_eq!(feed(&mut d, &frame(0x7c15, &[7])), Some(Request::AppSlots(7)));
         assert_eq!(feed(&mut d, &frame(0x7c16, &[29])), Some(Request::AppRemoveFusion(29)));
+        assert_eq!(feed(&mut d, &frame(0x7c17, &[2])), Some(Request::LinkSpeed(2)));
+        assert_eq!(feed(&mut d, &frame(0x7c17, &[3])), None);
+        assert_eq!(feed(&mut d, &frame(0x7c18, &[0, 35])), Some(Request::AppFree { fusion: 0, other: 35 }));
+        assert_eq!(feed(&mut d, &frame(0x7c19, &[29, 0x80, 0x1f])), Some(Request::AppRead { slot: 29, offset: 0x1f80 }));
         let mut remove = vec![3];
         remove.extend_from_slice(b"Fox Hunt\0\0\0\0\0\0\0\0");
         assert_eq!(
@@ -387,7 +402,13 @@ mod tests {
 /// K5Viewer v2 display stream. Bound each turn to four half-lines (~11ms
 /// wire time) and never interpret remote key injection. Shadow the exact
 /// vertical pages so an unchanged screen costs no UART bandwidth.
+/// Line speeds Radio Lab may choose, and the screen packet interval that
+/// keeps the blocking sender below about half of the main loop.
+pub const LINK_BAUD: [u32; 3] = [38_400, 115_200, 230_400];
+pub const LINK_INTERVAL_MS: [u32; 3] = [16, 8, 4];
+
 pub struct Mirror {
+    interval: u32,
     previous: [u8; 1024],
     cursor: usize,
     forced: usize,
@@ -398,6 +419,7 @@ pub struct Mirror {
 impl Mirror {
     pub const fn new() -> Self {
         Self {
+            interval: 16,
             previous: [0; 1024],
             cursor: 0,
             forced: 0,
@@ -409,6 +431,15 @@ impl Mirror {
     pub fn stop(&mut self) {
         self.ping = None;
     }
+    /// Send every tile again, for example after the line speed changed.
+    pub fn refresh(&mut self) {
+        self.forced = 128;
+        self.cursor = 0;
+    }
+    /// Milliseconds between screen packets: shorter on a faster line.
+    pub fn set_interval(&mut self, ms: u32) {
+        self.interval = ms.max(1);
+    }
     pub fn ping(&mut self, now: u32) {
         if self.ping.is_none_or(|t| now.wrapping_sub(t) > 2500) {
             self.forced = 128;
@@ -417,7 +448,7 @@ impl Mirror {
         self.ping = Some(now);
     }
     pub fn next(&mut self, now: u32, screen: &[u8; 1024], flags: u8, out: &mut [u8; 43]) -> usize {
-        if self.ping.is_none_or(|t| now.wrapping_sub(t) > 2500) || now.wrapping_sub(self.sent) < 16
+        if self.ping.is_none_or(|t| now.wrapping_sub(t) > 2500) || now.wrapping_sub(self.sent) < self.interval
         {
             return 0;
         }

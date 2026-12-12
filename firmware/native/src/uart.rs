@@ -61,6 +61,13 @@ impl Uart {
         Some(byte)
     }
 
+    /// Change the line speed after everything queued has left. The radio
+    /// starts at 38400 and returns there on its own (see `link`).
+    pub fn set_baud(&mut self, baud: u32) {
+        while read(USART1 + SR) & 1 << 6 == 0 {}
+        write(USART1 + BRR, 48_000_000 / baud);
+    }
+
     pub fn send(&mut self, bytes: &[u8]) {
         for &b in bytes {
             while read(USART1 + SR) & 1 << 7 == 0 {}

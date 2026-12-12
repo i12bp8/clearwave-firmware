@@ -151,6 +151,54 @@ pub fn fusion_count(storage: &mut Flash) -> u8 {
     })
 }
 
+/// Previous-firmware apps and unrecognised (but readable) slots.
+pub fn slot_counts(storage: &mut Flash) -> (u8, u8) {
+    storage.with_flash(|flash| {
+        let (mut fusion, mut other) = (0, 0);
+        for slot in 0..SLOTS {
+            match read_header(flash, slot).map(|b| Slot::classify(&b)) {
+                Some(Slot::Fusion) => fusion += 1,
+                Some(Slot::Other) => other += 1,
+                _ => {}
+            }
+        }
+        (fusion, other)
+    })
+}
+
+/// Free every slot that holds neither a ClearWave app nor nothing: erase
+/// previous-firmware apps and unrecognised data after the owner confirmed it
+/// in Lab. Each slot is checked again right before its erase; ClearWave apps,
+/// blank and unreadable slots are left alone. The first failure stops the run
+/// and is never retried. Returns the status and how many slots were freed.
+pub fn free_slots(storage: &mut Flash) -> (u8, u8) {
+    storage.with_flash(|flash| {
+        let mut freed = 0;
+        for slot in 0..SLOTS {
+            if !matches!(read_header(flash, slot).map(|b| Slot::classify(&b)), Some(Slot::Fusion | Slot::Other)) {
+                continue;
+            }
+            let base = slot_base(slot);
+            if !flash.erase(base) || !flash.erase(base + CODE_OFFSET)
+                || read_header(flash, slot) != Some([0xFF; HEADER_BYTES])
+            {
+                return (status::WRITE_FAILED, freed);
+            }
+            freed += 1;
+        }
+        (status::REMOVED, freed)
+    })
+}
+
+/// 128 bytes of an app slot, for a copy before freeing it. Read-only and
+/// confined to the slot.
+pub fn read_slot(storage: &mut Flash, slot: u8, offset: u16, out: &mut [u8; 128]) -> bool {
+    if slot >= SLOTS || u32::from(offset) + 128 > app::SLOT_BYTES {
+        return false;
+    }
+    storage.with_flash(|flash| flash.read(slot_base(slot) + u32::from(offset), out))
+}
+
 /// Erase every previous-firmware app after the owner approved them together.
 /// Each slot is checked again right before its erase; the first failure stops
 /// the run and is never retried. Returns the status and how many were removed.

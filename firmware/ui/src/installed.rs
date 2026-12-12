@@ -125,6 +125,11 @@ impl Ui {
         }
     }
 
+    /// True once the last install finished; its result screen can be replaced.
+    pub fn install_done(&self) -> bool {
+        matches!(self.installed.offer.map(|o| o.stage), Some(Stage::Finished(_)))
+    }
+
     /// True while an approved install is receiving data.
     pub fn installing(&self) -> bool {
         matches!(self.installed.offer.map(|o| o.stage), Some(Stage::Receiving { .. }))

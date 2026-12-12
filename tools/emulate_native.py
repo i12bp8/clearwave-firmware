@@ -543,17 +543,14 @@ def check_installed_apps(args, image, shots, idle):
         return lab_replies(bytes(radio.uart_tx))
 
     assert send(0x7c13, b"\0") == [(0x7c94, bytes([0, 62, 0, 0]))]
-    # Lab is always linked: the offer goes straight to the review screen.
-    assert send(0x7c10, header, 5_000_000) == [(0x7c90, bytes([0, 0, 0]))]
-    shots["app_install"] = radio.screen()
-    assert not radio.erases and not radio.programs, "wrote before approval"
-    # Data before approval is ignored.
-    assert send(0x7c11, struct.pack("<HBB", 0, 4, 0) + stream[:4]) == []
-    radio.uart_tx.clear()
-    radio.press("menu")
-    assert lab_replies(bytes(radio.uart_tx)) == [(0x7c91, bytes([3, 0, 0]))]
+    # Confirmed in Lab: the radio picks a slot and erases it at once, then
+    # shows progress. Nothing is programmed before the data arrives.
+    got = send(0x7c10, header, 5_000_000)
+    assert got == [(0x7c90, bytes([0, 0, 0])), (0x7c91, bytes([3, 0, 0]))], got
+    assert not radio.programs, "programmed before the data arrived"
     # Slot 0 holds a Fusion app; a blank slot wins over slot 1's unknown data.
     assert radio.erases == [0x106000, 0x107000], [hex(e) for e in radio.erases]
+    shots["app_install"] = radio.screen()
     for offset in range(0, len(stream), 128):
         chunk = stream[offset:offset + 128]
         reply = send(0x7c11, struct.pack("<HBB", offset, len(chunk), 0) + chunk, 2_000_000)
@@ -616,9 +613,10 @@ def check_installed_apps(args, image, shots, idle):
     radio.run(43_000_000)
     assert send(0x7c13, bytes([62])) == [(0x7c94, bytes([64,64,62,2])+title(62)[32:48]+title(63)[32:48])]
     assert send(0x7c10, title(64)) == [(0x7c90, bytes([5,0,0]))]
-    assert send(0x7c10, title(63)) == [(0x7c90, bytes(3))]
     assert not radio.erases and not radio.programs
-    print("App install with keypad approval, Fusion slot protection, launch, tuning and CRC refusal passed.")
+    assert send(0x7c10, title(63)) == [(0x7c90, bytes(3)), (0x7c91, bytes([3,0,0]))]
+    assert radio.erases == [0x180000, 0x181000] and not radio.programs, [hex(e) for e in radio.erases]
+    print("App install confirmed in Lab, Fusion slot protection, launch, tuning and CRC refusal passed.")
 
     # Removal: the slot map names each app, only the owner's M erases, and
     # unrecognised data is never offered.
@@ -689,6 +687,33 @@ def check_installed_apps(args, image, shots, idle):
     assert send(0x7c13, b"\0") == [(0x7c94, bytes([1, 63, 0, 1]) + header[32:48])]
     assert not radio.violations, radio.violations
     print("Removing all previous-firmware apps with a count check passed.")
+
+    # Free every slot that is not a ClearWave app: previous-firmware apps and
+    # unrecognised data, after a read-only copy. ClearWave apps stay.
+    flash = fixture()
+    fox = bytearray(b"FAP1" + bytes(60))
+    fox[20:23] = b"Fox"
+    flash[0x102000:0x102040] = fox
+    for slot in (2, 40):
+        base = 0x102000 + slot * 0x2000
+        flash[base:base + 0x2000] = bytes((slot * 7 + i) % 251 for i in range(0x2000))
+    flash[0x10C000:0x10C040] = header
+    radio = Radio(image, args.elf, flash)
+    radio.run(43_000_000)
+    base = 0x102000 + 40 * 0x2000
+    assert send(0x7c19, bytes([40]) + struct.pack("<H", 0x1F80)) == [(0x7c99, bytes([40, 0x80, 0x1F]) + bytes(flash[base + 0x1F80:base + 0x2000]))]
+    assert send(0x7c19, bytes([40]) + struct.pack("<H", 0x1F81)) == [(0x7c99, bytes([40, 0x81, 0x1F]))], "read past the slot"
+    assert send(0x7c19, bytes([64, 0, 0])) == [(0x7c99, bytes([64, 0, 0]))], "read past the app area"
+    assert send(0x7c18, bytes([1, 1])) == [(0x7c95, bytes([10, 0, 0]))], "stale counts accepted"
+    assert not radio.erases
+    radio.removable = {0x102000}
+    got = send(0x7c18, bytes([1, 2]), 8_000_000)
+    assert got == [(0x7c95, bytes([0, 0, 0])), (0x7c97, bytes([9, 3, 0]))], got
+    assert sorted(radio.erases) == [0x102000, 0x103000, 0x106000, 0x107000, 0x152000, 0x153000], [hex(e) for e in radio.erases]
+    assert flash[0x10C000:0x10C040] == header, "a ClearWave app was erased"
+    assert send(0x7c13, b"\0") == [(0x7c94, bytes([1, 64, 0, 1]) + header[32:48])]
+    assert not radio.violations, radio.violations
+    print("Freeing all non-ClearWave slots with a count check and a bounded read-only copy passed.")
 
 
 def check_receive_tools(args, image, shots, idle):
@@ -791,6 +816,18 @@ def check_receive_tools(args, image, shots, idle):
     link.press("exit")
     link.press("exit")
     assert not link.edit_writes
+    # A faster line on request, and back to 38400 after three silent seconds.
+    def brr():
+        return int.from_bytes(link.cpu.mem_read(USART1 + 0x08, 4), "little")
+    assert brr() == 1250
+    reply = chirp(0x7c17, bytes([2]))
+    assert reply[:2] == b"\x98\x7c" and reply[4] == 2, reply
+    assert brr() == 208, brr()
+    start = link.ticks
+    while (link.ticks - start) * 50e-6 < 3.6:
+        link.run(1_000_000)
+    assert brr() == 1250, "line speed did not return to 38400"
+    assert chirp(0x7c17, bytes([3])) == b"", "unknown speed accepted"
     session = bytes.fromhex("6a395764")
     block = bytearray(link.flash[:128])
     struct.pack_into("<I", block, 0, 14552500)

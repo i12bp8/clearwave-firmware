@@ -545,6 +545,10 @@ mod app {
         let boot_bank = radio.catalog().active_bank();
         let mut next_block = 0u16;
         let mut serial = radio.storage.as_ref().map(|_| crate::uart::Uart::open());
+        // A faster line Lab asked for, and the last time a valid frame arrived.
+        // Three silent seconds return the radio to 38400 for every other tool.
+        let mut link_speed = 0u8;
+        let mut link_seen = 0u32;
         let mut decoder = clearwave_ui::serial::Decoder::new();
         let mut session: Option<u32> = None;
         // An app install offered by a linked Lab; nothing is written before
@@ -628,8 +632,27 @@ mod app {
                 use clearwave_ui::serial::{MAX_READ, Request, encode, identity};
                 let mut out = [0u8; MAX_READ + 16];
                 let mut lab_request = None;
+                if link_speed != 0 && now.wrapping_sub(link_seen) > 3000 {
+                    link_speed = 0;
+                    port.set_baud(clearwave_ui::serial::LINK_BAUD[0]);
+                    mirror.set_interval(clearwave_ui::serial::LINK_INTERVAL_MS[0]);
+                }
                 while let Some(byte) = port.byte() {
-                    match decoder.push(byte) {
+                    let request = decoder.push(byte);
+                    if request.is_some() {
+                        link_seen = now;
+                    }
+                    match request {
+                        Some(Request::LinkSpeed(speed)) if !import_started && !uploading && !ui.cable_open() => {
+                            let n = encode(0x7c98, &[speed, 0, 0], &mut out);
+                            port.send(&out[..n]);
+                            link_speed = speed;
+                            port.set_baud(clearwave_ui::serial::LINK_BAUD[usize::from(speed)]);
+                            mirror.set_interval(clearwave_ui::serial::LINK_INTERVAL_MS[usize::from(speed)]);
+                            mirror.refresh();
+                            decoder = clearwave_ui::serial::Decoder::new();
+                            break;
+                        }
                         Some(Request::Lab(data)) if !import_started => {
                             match ui.remote_key(&data) {
                                 Some(key) => remote_key = Some(key),
@@ -721,11 +744,12 @@ mod app {
                         }
                         Some(Request::AppBegin(raw)) => {
                             use crate::installed::{Install, status};
+                            let mut approved = None;
                             let reply = if !ui.lab_linked() || import_started || install.is_some() {
                                 status::REFUSED
                             } else {
                                 match Install::offer(raw) {
-                                    Ok(offer) => {
+                                    Ok(mut offer) => {
                                         let h = *offer.header();
                                         let update = ui.installed().iter().any(|&slot| {
                                             crate::installed::title(storage, slot) == Some(h.name)
@@ -733,7 +757,16 @@ mod app {
                                         if ui.installed().len() >= capacity && !update {
                                             status::NO_SLOT
                                         } else if ui.install_offer(h.name, h.version, offer.total(), update) {
-                                            install = Some(offer);
+                                            // Confirmed in Lab: no review on the radio. Choose
+                                            // and erase the slot now; the radio shows progress.
+                                            let code = offer.approve(storage);
+                                            if code == status::READY {
+                                                ui.install_progress(0, offer.total());
+                                                install = Some(offer);
+                                            } else {
+                                                ui.install_finished(false);
+                                            }
+                                            approved = Some(code);
                                             dirty = true;
                                             last_input = now;
                                             status::WAITING
@@ -745,6 +778,49 @@ mod app {
                                 }
                             };
                             let n = encode(0x7c90, &[reply, 0, 0], &mut out);
+                            port.send(&out[..n]);
+                            if let Some(code) = approved {
+                                let n = encode(0x7c91, &[code, 0, 0], &mut out);
+                                port.send(&out[..n]);
+                            }
+                        }
+                        Some(Request::AppFree { fusion, other }) => {
+                            // Confirmed in Lab with the counts it showed.
+                            use crate::installed::status;
+                            let reply = if !ui.lab_linked() || import_started || install.is_some() {
+                                status::REFUSED
+                            } else if fusion == 0 && other == 0
+                                || crate::installed::slot_counts(storage) != (fusion, other)
+                            {
+                                status::NOT_FOUND
+                            } else {
+                                status::WAITING
+                            };
+                            let n = encode(0x7c95, &[reply, 0, 0], &mut out);
+                            port.send(&out[..n]);
+                            if reply == status::WAITING {
+                                let frame = unsafe { &mut *core::ptr::addr_of_mut!(CW_FRAME) };
+                                ui.render_message(frame, b"Apps", b"Freeing space...");
+                                display.present(frame.pages());
+                                let (code, freed) = crate::installed::free_slots(storage);
+                                capacity = ui.refresh_installed(|apps| crate::installed::scan(storage, apps));
+                                let n = encode(0x7c97, &[code, freed, 0], &mut out);
+                                port.send(&out[..n]);
+                                dirty = true;
+                            }
+                        }
+                        Some(Request::AppRead { slot, offset }) if !import_started => {
+                            let mut data = [0u8; 3 + 128];
+                            data[0] = slot;
+                            data[1..3].copy_from_slice(&offset.to_le_bytes());
+                            let mut chunk = [0u8; 128];
+                            let len = if crate::installed::read_slot(storage, slot, offset, &mut chunk) {
+                                data[3..].copy_from_slice(&chunk);
+                                131
+                            } else {
+                                3
+                            };
+                            let n = encode(0x7c99, &data[..len], &mut out);
                             port.send(&out[..n]);
                         }
                         Some(Request::AppData { offset, len, data }) if ui.installing() => {
