@@ -35,6 +35,19 @@ __aeabi_memcpy:
     bne 3f
 .thumb_func
 __aeabi_memcpy4:
+    /* Four words per branch without saving registers on the stack.
+     * Carry means a full block remains. Restore the final 0..15 bytes. */
+    subs r2, #16
+    blo .Ltail2
+.Lblock2:
+    .rept 4
+    ldmia r1!, {r3}
+    stmia r0!, {r3}
+    .endr
+    subs r2, #16
+    bhs .Lblock2
+.Ltail2:
+    adds r2, #16
 2:
     cmp r2, #4
     blo 3f
@@ -72,6 +85,18 @@ __aeabi_memset:
 6:
     lsls r3, r0, #30
     bne 8f
+    /* Four words per branch without saving registers on the stack.
+     * Carry means a full block remains. Restore the final 0..15 bytes. */
+    subs r1, #16
+    blo .Ltail7
+.Lblock7:
+    .rept 4
+    stmia r0!, {r2}
+    .endr
+    subs r1, #16
+    bhs .Lblock7
+.Ltail7:
+    adds r1, #16
 7:
     cmp r1, #4
     blo 8f

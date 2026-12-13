@@ -84,10 +84,18 @@ pub struct Display {
 }
 
 impl Display {
-    /// Unpack the boot logo, show it, and remember it as the shown frame.
-    pub fn logo() -> Self {
+    /// A blank screen, for restarts into and out of app mode.
+    pub fn blank() -> Self {
+        Self::start(false)
+    }
+
+    /// One constructor for both starts, so a caller choosing at run time
+    /// reserves a single 1 KiB frame: the logo, or a blank screen.
+    pub fn start(logo: bool) -> Self {
         let mut shown = [0; 1024];
-        crate::logo::unpack(&mut shown);
+        if logo {
+            crate::logo::unpack(&mut shown);
+        }
         blit(&shown);
         Self { shown }
     }
@@ -100,6 +108,7 @@ impl Display {
             .zip(next.chunks_exact(128))
             .enumerate()
         {
+            let mut first_span = true;
             let mut x = 0;
             while x < 128 {
                 if old[x] == new[x] {
@@ -108,7 +117,7 @@ impl Display {
                 }
                 let start = x;
                 let mut end = x + 1;
-                // Repositioning costs three command bytes. Bridge shorter gaps.
+                // Only the two column commands repeat on this page. Bridge ties.
                 while end < 128 && end - x <= 3 {
                     if old[end] != new[end] {
                         x = end;
@@ -121,7 +130,10 @@ impl Display {
                     selected = true;
                 }
                 let column = (start + 4) as u8;
-                command(0xb0 | page as u8);
+                if first_span {
+                    command(0xb0 | page as u8);
+                    first_span = false;
+                }
                 command(0x10 | (column >> 4));
                 command(column & 15);
                 set(GPIOA, A0);

@@ -212,6 +212,7 @@ pub struct Receiver {
     rx_gpio: u16,
     /// The chip's squelch says a signal is present.
     signal: bool,
+    probe_at: u32,
 }
 
 impl Receiver {
@@ -286,6 +287,7 @@ impl Receiver {
             thresholds: squelch,
             rx_gpio,
             signal: false,
+            probe_at: now,
         }
     }
 
@@ -303,6 +305,7 @@ impl Receiver {
         let raw = sample(0x67);
         let valid = raw != 0xffff;
         let strength = if valid { raw & 511 } else { 0 };
+        crate::installed::observe(strength);
         match events {
             0x04 => self.signal = true,
             0x08 => self.signal = false,
@@ -348,7 +351,13 @@ impl Receiver {
     /// Fast-scan probe (Fusion's FAST pre-check): let the glitch indicator
     /// settle, discard the first RSSI read after tuning, then ask whether the
     /// level is within 4 dB of the squelch threshold. False means quiet.
-    pub fn likely_signal(&self) -> bool {
+    pub fn likely_signal(&mut self, now: u32) -> bool {
+        // Keep a candidate until the next probe interval. Quiet positions
+        // still advance immediately and the full squelch poll stays due.
+        if now.wrapping_sub(self.probe_at) < 3 {
+            return true;
+        }
+        self.probe_at = now;
         for _ in 0..50 {
             if sample(0x63) & 0xff < 200 {
                 break;

@@ -1,3 +1,5 @@
+**API 5 development source** · [Try Pulse](https://i12bp8.github.io/clearwave-site/?demo=pulse) · [SDK guide](https://github.com/i12bp8/clearwave-apps/blob/main/radio-apps/sdk/RUNTIME.md). The reviewed beta.11 installation remains on API 2.
+
 <a href="https://i12bp8.github.io/clearwave-site/"><img width="100%" alt="ClearWave firmware for the Quansheng UV-K5(8) V3" src="cover.svg"></a>
 
 <p align="center">

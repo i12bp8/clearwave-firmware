@@ -1,83 +1,192 @@
 # Building a ClearWave app
 
-Open [Create](https://i12bp8.github.io/clearwave-site/lab/#create) in Radio Lab. Use **Radio script** to try an idea in your browser. Choose **Rust SDK** for packet decoding, audio processing or custom graphics. Neither path requires a connected radio to build.
+A ClearWave app is a small native Rust program. It gets the keypad, the 128 × 64 display, the receiver, the audio sampler, the broadcast FM chip and a little storage. You build it on your computer, try it in the browser simulator, then install it on your radio from Radio Lab.
 
-## Write a radio script
+## API 5 preview
 
-Try **Channel Scout**. Select **Run preview**, then press ↑ to tune one step and move the signal slider to change the reading. The simulated radio starts at 145.525 MHz. The installed version starts on your active frequency. The preview has no cable access.
+[Run Pulse in the simulator](https://i12bp8.github.io/clearwave-site/?demo=pulse). Press **1** to inspect stack headroom and overruns, **M** to send the measurement to Pulse.Log, **M** again to save, then **2** to return. Reloading the page clears the simulated files. Pulse measures a generated tone when the simulated receiver hears the station at 145.525 MHz.
 
-Programs have eight unsigned variables, A through H. Use **Commands and keys** under the editor for the instruction list. One instruction takes 32 bytes. You have 125 instructions and must reach a `show` within 96 instructions on every path. A frame waits 20 to 2,000 ms and reads a new key. EXIT always closes the app. A frequency is in units of 10 Hz. A step of 1250 changes tuning by 12.5 kHz.
+**Check compatibility first.** The beta.11 installer supports API levels 1 and 2. Level 3 adds drawing, radio and transmit requests. Level 4 adds big apps. Use the simulator for levels 3–5 until a matching firmware release is available.
 
-```text
-home A
-tune A
-loop:
-rssi B
-clear
-text 2 4 Signal
-number 2 18 B
-bar 2 34 B
-show 100
-jump loop
-```
+Declare `api = 5` under `[package.metadata.clearwave]`. The [runtime guide](https://github.com/i12bp8/clearwave-apps/blob/main/radio-apps/sdk/RUNTIME.md) includes timing, storage and cleanup rules.
 
-Use **Save source** to keep an editable .cw file and **Open** to load it. Each starter has its own draft in this browser. You can stay connected while previewing. The slider drives the simulated RSSI from 0 to 511. The bar scales that range to the remaining screen width. Download a .cwa package to keep the compiled app. To install, connect a radio running ClearWave, choose **Install** and confirm in Lab. A matching name replaces the previous app. A script cannot initiate transmission, write settings or run arbitrary native code.
+| Task | API 5 calls | Limit |
+| --- | --- | --- |
+| Switch modules | `next_module`, `mount`, `read_mount` | One big module runs at a time. Return from main after scheduling a sibling. |
+| Measure a tone | `stream`, `tone_power` | 32 samples per half-buffer, 8 to 38.4 kHz |
+| Share data | `post`, `take` | One volatile 24-byte message shared by all apps |
+| Wait for events | `timer`, `watch`, `wait_ready` | One timer and one signal peak latch, polled cooperatively |
+| Save a file | `save_named`, `load_named`, `delete_named` | 104 bytes per named file when space permits. Updating the app erases files. |
+| Inspect performance | `profile` | Sampled stack margin, calls, cycles, delays and overruns. Browser timing is modeled. |
 
-### Draw a live instrument
+## From idea to radio
 
-Choose **Signal Trail** and change the signal slider. Each call to `plot 30 B` adds a reading to a shared 64-sample history, drawn 16 pixels high from y = 30. Use `mhz 3 13 A` for a tuning value in 10 Hz units, `tiny 3 2 SIGNAL` for a label and `box 0 25 128 1` for a horizontal line. Use the insert buttons to edit your draft. Ctrl or Command with Enter restarts the preview.
+1. **Get the SDK.** Download it from [Create](https://i12bp8.github.io/clearwave-site/lab/#create). You need the pinned Rust toolchain with the `thumbv6m-none-eabi` target and GNU Arm binutils.
+2. **Start a project.** From the SDK root, run `python3 tools/clearapp.py new Laps --github YOUR_LOGIN`. This creates `radio-apps/laps` with a working starter.
+3. **Build.** Run `cargo generate-lockfile --offline` inside `radio-apps`, then `bash tools/build_apps.sh` from the root. Packages land in `target/app-candidates/`.
+4. **Run it in the browser.** In Radio Lab, open **Apps → Test a local app**, choose your `.cwa` and select **Run in simulator**. The simulator runs the exact package on an emulated Cortex-M0+ with the same API. No cable or radio needed.
+5. **Try it on your radio.** Connect a radio running ClearWave and select **Install for testing**. Confirm on the keypad. A matching name replaces the earlier version.
+6. **Share it.** Open a pull request on [clearwave-apps](https://github.com/i12bp8/clearwave-apps). Reviewed apps join the catalog and the simulator.
 
-**Morse preview** and **Chat preview** use a virtual receiver in the browser. Press M for a Morse example, or use the arrows for two preset chat messages. Change the text after `morse` or `message` to try your own. Use up to 24 ASCII characters and one event per frame. Morse accepts letters, digits and spaces. These commands exercise local message composition and display only. They do not model a radio link or produce RF. You can save the source. Packaging and installation are disabled for these prototypes.
-
-## Test a local app
-
-Open **Apps → Test a local app** in Lab and choose one trusted `.cwa` file. Lab checks the size, format and checksums locally. You can inspect the name, version and SHA-256 without a cable. **Clear** forgets the selection. Neither selection nor installation adds it to the catalog.
-
-**Install for testing** writes to a connected radio after confirmation. A matching name replaces the previous package. Native code has full device access. Keep the affected radio off if a cable connection has caused transmission.
-
-## Use the Rust SDK
-
-Download the SDK from Create. From its root, run `python3 tools/clearapp.py new Laps --github YOUR_LOGIN`. This creates a private project under `radio-apps/laps`. Run `cargo generate-lockfile --offline` inside `radio-apps`, then `bash tools/build_apps.sh` from the root with the pinned Rust toolchain, the thumbv6m-none-eabi target and Arm binutils. The following example can replace the generated main file.
+## Your first app
 
 ```rust
 #![no_std]
 #![no_main]
-use clearwave_app::{Font, Key, Radio};
+use clearwave_app::{Font, Key, Modulation, Radio};
 
 clearwave_app::entry!(main);
 
-fn main(radio: Radio) {
+fn main(r: Radio) {
+    r.tune(r.frequency(), Modulation::Fm);
     loop {
-        radio.clear();
-        radio.text(0, 0, Font::Normal, b"Hello", true);
-        radio.present();
-        if radio.key() == Some(Key::Exit) {
+        let level = r.rssi(); // 0–511, about half a dB per step
+        r.clear();
+        r.text(2, 2, Font::Normal, b"Signal", true);
+        r.fill(2, 24, (level / 4) as u8, 10, true);
+        r.present();
+        if r.key() == Some(Key::Exit) {
             return; // back to the Apps menu
         }
-        radio.delay_ms(20);
+        r.delay_ms(50);
     }
 }
 ```
 
-Packages and their candidate list go to `target/app-candidates/`. The site includes only entries in its separately reviewed catalog. A change to a reviewed package invalidates the digest and stops staging.
+`main` runs until it returns. The radio then shows the Apps menu and retunes its own receiver.
 
-| Call | What it does |
+## API reference
+
+Every call lives on `Radio`, which `entry!` hands to `main`. The development SDK supports levels 1 through 5. Level 3 calls check the radio's level themselves, so an app that uses them still runs on older firmware: drawing does nothing, `event` falls back to `key` presses and `transmit` reports `Unavailable`. Set `api = 3` under `[package.metadata.clearwave]` when the app needs level 3 to be useful; level 2 apps need nothing.
+
+### Time and keys
+
+| Call | Notes |
 | --- | --- |
-| `key`, `now_ms`, `delay_ms` | Debounced key presses, time and waiting |
-| `clear`, `fill`, `text`, `present` | Draw on the 128 × 64 screen, then show it |
-| `tune`, `rssi`, `speaker` | Receive from 18 to 1300 MHz in FM, AM or USB, read signal strength, play audio |
-| `audio_open`, `audio_sample`, `audio_close` | Sample received audio (12 bits, centred on 2048) for decoders. Use decoder_input for silent FM or wide discriminator audio |
-| `asset_read` | Read up to 4 KB of packaged data |
-| `load`, `save` | 32 bytes of settings, written safely like a channel edit |
-| `frequency` | The radio's frequency when the app started |
-| `activity` | Read a recent receive frequency by index |
-| `broadcast`, `broadcast_locked` | Tune the FM broadcast chip and check station lock |
-| `review_import` | Request the channel import prompt. Only M on the radio can grant access |
+| `now_ms() -> u32` | Milliseconds since power-on. Wraps after about 49 days. |
+| `delay_ms(ms: u32)` | Waits up to 10 s per call. Keep loops at 10–50 ms so keys feel instant. |
+| `key() -> Option<Key>` | The next debounced press. Up and Down repeat while held. `Key` is `Menu`, `Exit`, `Up`, `Down`, `Star`, `F`, `Side1`, `Side2` or `Digit(0..=9)`. |
 
-The SDK targets API level 2.
+### Display
 
-There is no transmit call. Limits: 4092 bytes of code, no static variables (keep state on the stack or in the settings), 64 physical slots of 8 KiB. A panic shows *App stopped* and the radio needs a restart.
+| Call | Notes |
+| --- | --- |
+| `clear()` | Clears the frame to white. |
+| `fill(x, y, w, h, ink)` | Filled rectangle. `ink` true draws black. One-pixel lines are rectangles. |
+| `text(x, y, font, bytes, ink) -> u8` | ASCII text. Returns the x after the last glyph. `Font::Tiny` (small uppercase), `Font::Normal`, `Font::Big` (digits, point and minus only). |
+| `present()` | Sends the changed parts of the frame to the LCD. Draw everything, then present once per loop. |
 
-### Share with the community
+The screen is 128 × 64 pixels, origin at the top left.
 
-Test the exact package in **Apps → Test a local app**. Add a short description, a 128 × 64 screenshot and a button guide to help people use it. See [the FM Radio manifest](https://github.com/i12bp8/clearwave-apps/blob/main/radio-apps/fm-radio/Cargo.toml) for the button metadata. Follow the [submission guide](https://github.com/i12bp8/clearwave-apps/blob/main/CONTRIBUTING.md) to request a review. A local test never publishes your app.
+### Receiver
+
+| Call | Notes |
+| --- | --- |
+| `tune(frequency_10hz, Modulation) -> bool` | 18–1300 MHz in 10 Hz units: 14552500 is 145.525 MHz. `Fm`, `Am`, `Usb`, plus `FmAudio` and `Discriminator`, which route audio to the sampler with the speaker off. Returns false when refused. |
+| `rssi() -> u16` | Raw strength 0–511. `panel::dbm(raw)` converts to approximate dBm, `panel::level(raw)` to a 0–120 bar. |
+| `speaker(on)` | Plays received audio while tuned. |
+| `frequency() -> u32` | Where the radio was tuned when the app started. |
+| `activity(index) -> u32` | Recent receive frequencies, newest first. Zero ends the list. |
+| `decoder_input(frequency, mode) -> bool` | Prefers a silent audio route. If the radio has none, asks the owner before using the speaker. |
+
+### Audio sampling
+
+| Call | Notes |
+| --- | --- |
+| `audio_open()`, `audio_close()` | Start and stop capture of received audio. Always close before returning. |
+| `audio_sample() -> u16` | One 12-bit sample centred on 2048. |
+| `Sampler::<PERIOD>` | Takes samples at a fixed rate from the 48 MHz clock. `Sampler::<6000>` gives 8 kHz. |
+
+The `dsp` module has `power` (a Goertzel detector for one tone) and `pitch` (the frequency of a clean single tone). Together they cover CTCSS-style tones, Morse, DTMF pairs and simple AFSK.
+
+### Broadcast FM
+
+| Call | Notes |
+| --- | --- |
+| `broadcast(tenths, audible)` | Tunes 87.5–108.0 MHz in 100 kHz steps (875–1080) and optionally plays it. |
+| `broadcast_locked() -> bool` | True when the FM chip reports a station. |
+
+### Storage and assets
+
+| Call | Notes |
+| --- | --- |
+| `load() -> [u8; 32]` | This app's settings. All 0xFF before the first save. |
+| `save(&[u8; 32]) -> bool` | A flash write, staged so a power cut cannot damage the app. Save on exit or on request, never in a loop. |
+| `asset_read(offset, buffer) -> usize` | Reads data packaged with the app: fonts, tables, maps or images, up to about 4 KB. |
+| `review_import()` | Asks the radio to show its channel import prompt after the app returns. Only M on the radio grants access. |
+
+### Level 3: events, drawing and the chip
+
+| Call | Notes |
+| --- | --- |
+| `event(timeout_ms) -> Option<Event>` | `Press`, `Release` and `Long` (held 600 ms) for every key, plus `PttDown` and `PttUp`. Waits up to `timeout_ms`; 0 polls. Use it for games, keyers and anything that tracks held keys. |
+| `pixel`, `line`, `invert` | Single pixels, lines and inverted boxes with `Ink::Set`, `Clear` or `Invert`. |
+| `blit(x, y, w, h, bits, ink)` | A 1-bit image, rows top to bottom, most significant bit first. Keep images in assets. |
+| `text_width(font, text) -> u8` | Measure before drawing, to centre or right-align. |
+| `frame() -> Option<&mut [u8; 1024]>` | The display memory itself, 8 pixels per byte in ST7565 pages. The fastest way to draw scopes and waterfalls. |
+| `bk_read`, `bk_write` | Raw BK4819 registers for anything the API does not cover. Writes that would key or retune the transmitter are refused. |
+| `sweep(start, step, out, settle_us) -> usize` | Measures many channels in firmware, far faster than tuning from the app: 128 channels in under 100 ms at 350 µs each. Stops early on a key press. |
+| `beep(hz, ms)` | A local tone from the speaker. Never transmitted. |
+| `battery() -> Option<Battery>` | Percent and millivolts. |
+| `backlight(Some(0..=10))`, `backlight(None)` | Your own brightness, or back to the owner's. |
+| `random()`, `cycles()`, `stack_free()` | A seeded random number, a 48 MHz cycle counter for precise timing, and the stack left for you. |
+
+### Level 3: transmitting
+
+`transmit(frequency_10hz, Power) -> Result<Transmission, TxError>` keys up FM. The radio asks the owner once per run, keeps the app inside the owner's band profile, power, battery and time limit, and refuses on the receive-only image. See [transmitting apps](transmit.md).
+
+```rust
+let tx = r.transmit(r.frequency(), Power::Owner)?;
+for &d in b"1234" {
+    tx.dtmf(Some(d));
+    r.delay_ms(100);
+    tx.dtmf(None);
+    r.delay_ms(80);
+}
+// Dropping `tx` unkeys, even on an early return.
+```
+
+`Transmission` has `tone(Some(hz))`, `dtmf(Some(symbol))`, `on_air()` and `end()`. Automatic apps such as beacons are allowed: The DTMF Beacon example sends an ID at a fixed interval.
+
+### Layout helpers
+
+`panel` draws a consistent instrument screen: `begin(r, title, status)` for the title bar, `hint(r, keys)` for the key bar (it also presents), `tiny`, `number` and `frequency` for labels and values.
+
+## How the radio works
+
+- **Processor.** A PY32F071 Cortex-M0+ at 48 MHz. No hardware divide and no floating point. Integer maths and shifts keep apps fast and small.
+- **Receiver.** A BK4819 covers 18–1300 MHz. Retuning takes a few milliseconds. For a sweep, tune, wait about 10 ms, then read `rssi`.
+- **Audio.** The sampler reads the receiver's audio output through a 12-bit ADC. `FmAudio` and `Discriminator` give a silent path for decoders. `Discriminator` is wide enough for 9600 bit/s data.
+- **Broadcast FM.** A separate BK1080 chip. It shares the speaker with the main receiver, so the API switches between them for you.
+- **Display.** A 128 × 64 ST7565 LCD driven in 8-pixel-high pages. Only changed pages are sent, so small updates are cheap.
+
+## Big apps
+
+Add `big = true` under `[package.metadata.clearwave]` and the app becomes a big app (API level 4). When you open it, the radio saves your settings and restarts into **app mode**: a lean start that restores your settings and gives the app most of the radio's RAM, then restarts back to the home screen when the app returns. The return takes well under a second.
+
+| | Classic app | Big app |
+| --- | --- | --- |
+| Code, constants and initialised data | 4092 bytes | up to about 8 KB, stored in the same 8 KB slot as the assets |
+| Whole RAM image, including static variables | 4 KB, no static variables | up to 9 KB, static variables allowed |
+| Stack | about 2–4 KB | what the image leaves, at least 2 KB |
+| Starts | at once | after a quick restart |
+
+Static variables work as in any Rust program, so a big app can keep a waterfall history, a decoder state machine or a game level in memory. Band Scope, the example big app, keeps 3 KB of waterfall and peak-hold history. The radio checks the image against the stack it has and shows *App Damaged* rather than start an app that would not fit.
+
+## Fitting in 4 KB
+
+A classic app has 4092 bytes for code and constants and runs from RAM. It cannot have static variables: keep state on the stack or in the 32-byte store, or make it a big app. These keep any app small:
+
+- Avoid `core::fmt`, `format!` and panics with messages. Use `panel::number` and byte strings.
+- Avoid `/` and `%` on variables in hot paths. Multiply and shift instead. The FM Radio app divides by ten with `(x * 52429) >> 19`.
+- Put tables and images in assets and read them with `asset_read`, then draw them with `blit`.
+- Let the firmware do heavy work: `sweep` for scans, `frame` for bulk drawing, `line` and `text_width` instead of your own routines.
+- Build in release mode. The workspace profile already uses `opt-level = "z"`, LTO and abort on panic.
+
+A panic shows *App stopped*. On a radio this needs a restart. In the simulator, EXIT returns to Apps.
+
+## Share with the community
+
+Test the exact package in **Apps → Test a local app**, in the simulator and on your radio. Add a short description, a 128 × 64 screenshot and a button guide. See [the FM Radio manifest](https://github.com/i12bp8/clearwave-apps/blob/main/radio-apps/fm-radio/Cargo.toml) for the button metadata. Follow the [submission guide](https://github.com/i12bp8/clearwave-apps/blob/main/CONTRIBUTING.md) to request a review. A local test never publishes your app.
+
+Apps are trusted native code with full access to the radio. Install only apps you trust.

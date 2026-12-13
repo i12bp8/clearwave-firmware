@@ -17,14 +17,10 @@ pub const MAX_READ: usize = 128;
 pub fn crc16(bytes: &[u8]) -> u16 {
     let mut crc = 0u16;
     for &b in bytes {
-        crc ^= u16::from(b) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                crc << 1 ^ 0x1021
-            } else {
-                crc << 1
-            };
-        }
+        // Fold the high byte by x^12 + x^5 + 1 in two four-bit steps.
+        let x = b ^ (crc >> 8) as u8;
+        let x = u16::from(x ^ (x >> 4));
+        crc = (crc << 8) ^ (x << 12) ^ (x << 5) ^ x;
     }
     crc
 }
@@ -208,12 +204,14 @@ pub fn encode(opcode: u16, data: &[u8], out: &mut [u8; MAX_READ + 16]) -> usize 
     let size = 4 + data.len();
     out[..2].copy_from_slice(&[0xAB, 0xCD]);
     out[2..4].copy_from_slice(&(size as u16).to_le_bytes());
-    let mut body = [0u8; MAX_READ + 8];
+    let body = &mut out[4..4 + size];
     body[..2].copy_from_slice(&opcode.to_le_bytes());
     body[2..4].copy_from_slice(&(data.len() as u16).to_le_bytes());
-    body[4..size].copy_from_slice(data);
-    for i in 0..size {
-        out[4 + i] = body[i] ^ MASK[i % 16];
+    for (i, byte) in body[..4].iter_mut().enumerate() {
+        *byte ^= MASK[i];
+    }
+    for (i, (dst, src)) in body[4..].iter_mut().zip(data).enumerate() {
+        *dst = *src ^ MASK[(i + 4) % 16];
     }
     out[4 + size] = MASK[size % 16] ^ 0xFF;
     out[5 + size] = MASK[(size + 1) % 16] ^ 0xFF;
@@ -466,9 +464,12 @@ impl Mirror {
         }
         self.ping = Some(now);
     }
+    pub fn due(&self, now: u32) -> bool {
+        self.ping.is_some_and(|t| now.wrapping_sub(t) <= 2500)
+            && now.wrapping_sub(self.sent) >= self.interval
+    }
     pub fn next(&mut self, now: u32, screen: &[u8; 1024], flags: u8, out: &mut [u8; 43]) -> usize {
-        if self.ping.is_none_or(|t| now.wrapping_sub(t) > 2500) || now.wrapping_sub(self.sent) < self.interval
-        {
+        if !self.due(now) {
             return 0;
         }
         self.sent = now;
@@ -518,6 +519,21 @@ impl Mirror {
 mod viewer_tests {
     use super::*;
     #[test]
+    fn viewer_deadlines_survive_clock_wrap() {
+        let mut m = Mirror::new();
+        let mut out = [0; 43];
+        let now = u32::MAX - 7;
+        assert!(!m.due(now));
+        m.ping(now);
+        assert!(m.due(now));
+        m.next(now, &[0; 1024], 0, &mut out);
+        assert!(!m.due(7));
+        assert!(m.due(8));
+        assert!(m.due(2492));
+        assert!(!m.due(2493));
+    }
+
+    #[test]
     fn unchanged_frames_are_silent_and_disconnect_requires_full_sync() {
         let mut m = Mirror::new();
         let mut out = [0; 43];
@@ -539,4 +555,39 @@ mod viewer_tests {
         assert_eq!(m.next(3020, &pixels, 0, &mut out), 0);
     }
 
+}
+
+#[cfg(test)]
+mod wire_equivalence {
+    use super::*;
+
+    #[test]
+    fn every_two_byte_crc_matches_bitwise_xmodem() {
+        for input in 0..=u16::MAX {
+            let mut reference = input;
+            for _ in 0..16 {
+                reference = (reference << 1) ^ if reference & 0x8000 != 0 { 0x1021 } else { 0 };
+            }
+            assert_eq!(crc16(&input.to_be_bytes()), reference);
+        }
+    }
+
+    #[test]
+    fn in_place_reply_preserves_every_length_and_tail() {
+        let data: [u8; MAX_READ + 4] = core::array::from_fn(|i| i as u8);
+        for n in 0..=data.len() {
+            let mut out = [0x55; MAX_READ + 16];
+            let len = encode(0x051c, &data[..n], &mut out);
+            assert_eq!(len, n + 12);
+            assert_eq!(&out[..4], &[0xab, 0xcd, (n + 4) as u8, 0]);
+            let mut body = [0x1c, 5, n as u8, 0].to_vec();
+            body.extend_from_slice(&data[..n]);
+            body.extend_from_slice(&[0xff, 0xff]);
+            for (i, b) in body.iter().enumerate() {
+                assert_eq!(out[i + 4] ^ MASK[i % 16], *b);
+            }
+            assert_eq!(&out[len - 2..len], &[0xdc, 0xba]);
+            assert!(out[len..].iter().all(|&b| b == 0x55));
+        }
+    }
 }

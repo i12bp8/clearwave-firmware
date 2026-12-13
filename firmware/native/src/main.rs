@@ -157,6 +157,15 @@ mod app {
     }
 
     impl Radio {
+        /// App mode loads through a separate frame that is gone before the app starts.
+        #[inline(never)]
+        fn load_outlined() -> Self {
+            Self::load()
+        }
+
+        /// Inlined into `run`, as when it was its only caller: an outlined
+        /// call would stack this 1.9 KiB frame under `run`'s at boot.
+        #[inline(always)]
         fn load() -> Self {
             let opened = SpiFlash::open()
                 .ok_or(None)
@@ -515,10 +524,49 @@ mod app {
         })
     }
 
-    pub fn run() -> ! {
+    /// App mode: a lean boot that restores the owner's settings and runs one
+    /// big app. Kept out of `run` so the app starts at the shallowest stack:
+    /// `run` reserves its whole frame, main loop included, on entry.
+    #[inline(never)]
+    pub fn app_mode(slot: u8, frequency: u32) -> ! {
         board::init();
         lcd::init();
-        let mut display = lcd::Display::logo();
+        let mut display = lcd::Display::blank();
+        board::backlight(true);
+        let mut radio = Radio::load_outlined();
+        let set_up = crate::flash::SpiFlash::open()
+            .is_none_or(|mut f| clearwave_storage::setup::is_set_up(&mut f) != Some(false));
+        let mut ui = Ui::new(DisplaySettings { dual_watch_layout: radio.watch, inverted: false });
+        ui.power_defaults(radio.display.0, radio.display.1, radio.battery_type);
+        ui.set_transmit_build(cfg!(feature = "transmit"));
+        ui.voltage(radio.voltage);
+        if let Some((light, lock, resume)) = radio.timers {
+            ui.load_timers(light, lock, resume);
+        }
+        let journal = radio.storage.as_ref().filter(|_| set_up).map(|_| Journal::new());
+        if let Some(pages) = &journal {
+            let _ = ui.restore_preferences(pages, radio.catalog());
+        }
+        if set_up && let Some(storage) = radio.storage.as_mut() {
+            receive::init();
+            receive::configure(ui.sound());
+            // SAFETY: the single main thread owns the frame.
+            let frame = unsafe { &mut *core::ptr::addr_of_mut!(CW_FRAME) };
+            let battery = (radio.battery_calibration, radio.battery_type, u32::from(radio.voltage));
+            if !crate::installed::run_big(storage, slot, frame, &mut display, frequency, &mut ui, battery) {
+                ui.render_message(frame, b"App", b"Damaged");
+                display.present(frame.pages());
+                board::delay_ms(1200);
+            }
+        }
+        crate::installed::leave_app_mode()
+    }
+
+    pub fn run(returning: bool) -> ! {
+        board::init();
+        lcd::init();
+        // A restart out of app mode skips the logo.
+        let mut display = lcd::Display::start(!returning);
         board::backlight(true);
         let boot_at = board::millis();
         let mut radio = Radio::load();
@@ -546,6 +594,7 @@ mod app {
             radio.squelch = level.min(9);
             radio.load_watch(ui.watch_ranks());
         }
+
         // Save once input has been idle for SAVE_IDLE_MS. A failure disables
         // saving for this session: a write is never retried.
         let mut save_due = false;
@@ -600,9 +649,9 @@ mod app {
         });
         // Count storage and receiver initialization toward the visible interval.
         // EXIT can skip the splash and is consumed until released.
-        let mut skipped = false;
+        let mut skipped = returning;
         let mut splash_poll = boot_at;
-        while board::millis().wrapping_sub(boot_at) < 1500 {
+        while !returning && board::millis().wrapping_sub(boot_at) < 1500 {
             if board::millis().wrapping_sub(splash_poll) < 20 {
                 continue;
             }
@@ -649,13 +698,13 @@ mod app {
                 && let (Some(port), Some(storage)) = (serial.as_mut(), radio.storage.as_mut())
             {
                 use clearwave_ui::serial::{MAX_READ, Request, encode, identity};
-                let mut out = [0u8; MAX_READ + 16];
                 let mut lab_request = None;
                 if link_speed != 0 && now.wrapping_sub(link_seen) > 3000 {
                     link_speed = 0;
                     port.set_baud(clearwave_ui::serial::LINK_BAUD[0]);
                     mirror.set_interval(clearwave_ui::serial::LINK_INTERVAL_MS[0]);
                 }
+                // Do not clear the reply buffer on every idle pass.
                 while pending && let Some(byte) = port.byte() {
                     // Idle line noise cannot start a cable session. Protect
                     // both frame prefixes immediately, even when fragmented.
@@ -666,9 +715,11 @@ mod app {
                     if cable_busy || matches!(byte, 0xAB | 0x55) || request.is_some() {
                         cable_busy = tx_input.cable_busy(now, true);
                     }
-                    if request.is_some() {
-                        link_seen = now;
+                    if request.is_none() {
+                        continue;
                     }
+                    link_seen = now;
+                    let mut out = [0u8; MAX_READ + 16];
                     match request {
                         Some(Request::LinkSpeed(speed)) if !import_started && !uploading && !ui.cable_open() => {
                             let n = encode(0x7c98, &[speed, 0, 0], &mut out);
@@ -962,7 +1013,7 @@ mod app {
             } else {
                 mirror.stop();
             }
-            if rx.is_some() && let Some(port) = serial.as_mut() {
+            if rx.is_some() && mirror.due(now) && let Some(port) = serial.as_mut() {
                 let mut buf = [0; 43];
                 let flags = u8::from(saver.screen_off())
                     | (u8::from(rx.as_ref().is_some_and(|r| r.open && !rx_asleep)) << 2);
@@ -1228,6 +1279,16 @@ mod app {
                         port.send(&out[..n]);
                     }
                 }
+                // A big app runs in app mode: save the owner's settings, then restart into it.
+                if let Some(RadioRequest::LaunchApp(slot)) = request
+                    && radio.storage.as_mut().is_some_and(|s| crate::installed::is_big(s, slot))
+                {
+                    if let Some(pages) = &mut journal {
+                        let _ = ui.save_preferences(pages, radio.catalog(), radio.squelch);
+                    }
+                    board::clear(crate::regs::GPIOA, 1 << 8);
+                    crate::installed::enter_app_mode(slot, radio.vfo[radio.active].frequency_10hz);
+                }
                 if let Some(RadioRequest::LaunchApp(slot)) = request
                     && let Some(storage) = radio.storage.as_mut()
                 {
@@ -1236,7 +1297,8 @@ mod app {
                     board::clear(crate::regs::GPIOA, 1 << 8);
                     let frame = unsafe { &mut *core::ptr::addr_of_mut!(CW_FRAME) };
                     let frequency = radio.vfo[radio.active].frequency_10hz;
-                    if !crate::installed::launch(storage, slot, frame, &mut display, frequency, &mut ui) {
+                    let battery = (radio.battery_calibration, radio.battery_type, u32::from(radio.voltage));
+                    if !crate::installed::launch(storage, slot, frame, &mut display, frequency, &mut ui, battery) {
                         ui.render_message(frame, b"App", b"Damaged");
                         display.present(frame.pages());
                         board::delay_ms(1200);
@@ -1339,7 +1401,7 @@ mod app {
                 && ui.scan_probe_due()
                 && let Some(receiver) = &mut rx
                 && now.wrapping_sub(poll_at) >= 3
-                && !receiver.likely_signal()
+                && !receiver.likely_signal(now)
             {
                 probed_quiet = true;
                 if let Some(next) = ui.scan_skip_quiet(radio.catalog()) {
@@ -1491,5 +1553,9 @@ mod app {
 
 #[cfg(target_os = "none")]
 fn main_loop() -> ! {
-    app::run()
+    // A note left before a restart: run a big app, or come back from one.
+    match installed::take_mode() {
+        Some(installed::Mode::Launch { slot, frequency }) => app::app_mode(slot, frequency),
+        mode => app::run(matches!(mode, Some(installed::Mode::Return))),
+    }
 }

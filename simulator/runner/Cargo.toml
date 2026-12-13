@@ -1,0 +1,14 @@
+[package]
+name = "clearwave-app-runner"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Headless host test runner for installable ClearWave apps (.cwa)"
+
+[dependencies]
+clearwave-ui = { path = "../../firmware/ui" }
+
+# A workspace of its own: the root workspace stays unchanged, and app
+# developers can use this crate from outside the monorepo.
+[workspace]

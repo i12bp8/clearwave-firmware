@@ -173,10 +173,22 @@ pub fn millis() -> u32 {
         let now = read(SYST_CVR) & 0x00FF_FFFF;
         CYCLES += LAST.wrapping_sub(now) & 0x00FF_FFFF; // the counter counts down
         LAST = now;
-        MILLIS = MILLIS.wrapping_add(CYCLES / CYCLES_PER_MS);
-        CYCLES %= CYCLES_PER_MS;
+        // The M0+ has no divide instruction. Most calls are within a tick.
+        if CYCLES >= CYCLES_PER_MS {
+            let elapsed = CYCLES / CYCLES_PER_MS;
+            MILLIS = MILLIS.wrapping_add(elapsed);
+            CYCLES -= elapsed * CYCLES_PER_MS;
+        }
         MILLIS
     }
+}
+
+/// 48 MHz cycles since boot, wrapping. Exact while `millis` keeps up.
+pub fn cycles() -> u32 {
+    let ms = millis();
+    // SAFETY: single-threaded main loop; no interrupt touches the timebase.
+    ms.wrapping_mul(CYCLES_PER_MS)
+        .wrapping_add(unsafe { CYCLES })
 }
 
 pub fn delay_ms(ms: u32) {
@@ -291,5 +303,102 @@ impl AudioTap {
         write(DAC + 8, self.dac.1);
         write(RCC_APBENR1, self.clocks);
         write(GPIOA + MODER, self.mode);
+    }
+}
+
+// PY32F071: TIM3 update TRGO -> ADC1 regular channel 4 -> DMA1 channel 1.
+// Map and trigger facts from the pinned Puya LL ADC, DMA and CMSIS headers.
+const TIM3: usize = 0x4000_0400;
+const DMA: usize = 0x4002_0000;
+const CH1: usize = DMA + 8;
+const MAP: usize = 0x4001_0008;
+const HALF: usize = 32;
+static mut PCM: [u16; 2 * HALF] = [0; 2 * HALF];
+
+pub struct Stream {
+    cr2: u32,
+    map: u32,
+    over: u32,
+}
+impl Stream {
+    pub fn start(rate: u32) -> Option<Self> {
+        if !matches!(rate, 8000 | 9600 | 12000 | 16000 | 19200 | 24000 | 38400) {
+            return None;
+        }
+        modify(RCC_AHBENR, 0, 1);
+        modify(RCC_APBENR2, 0, 1);
+        if read(CH1) & 1 != 0 || read(RCC_APBENR1) & 2 != 0 || read(ADC1 + ADC_SQR3) != 4 {
+            return None;
+        }
+        let stream = Self {
+            cr2: read(ADC1 + ADC_CR2) & !(1 << 22),
+            map: read(MAP) & 63,
+            over: 0,
+        };
+        modify(RCC_APBENR1, 0, 2);
+        write(TIM3, 0);
+        write(TIM3 + 4, 0);
+        write(TIM3 + 0x28, 0);
+        write(TIM3 + 0x2c, 48_000_000 / rate - 1);
+        write(TIM3 + 0x14, 1);
+        write(TIM3 + 4, 2 << 4);
+        modify(MAP, 63, 0);
+        write(DMA + 4, 15);
+        write(CH1 + 4, (2 * HALF) as u32);
+        write(CH1 + 8, (ADC1 + ADC_DR) as u32);
+        write(CH1 + 12, core::ptr::addr_of_mut!(PCM) as u32);
+        write(CH1, 1 << 12 | 1 << 10 | 1 << 8 | 1 << 7 | 1 << 5 | 1);
+        write(ADC1 + ADC_SR, 0);
+        write(
+            ADC1 + ADC_CR2,
+            (stream.cr2 & !(7 << 17 | 2)) | 4 << 17 | 1 << 20 | 1 << 8,
+        );
+        write(TIM3, 1);
+        Some(stream)
+    }
+    pub fn ready(&self) -> bool {
+        read(DMA) & 14 != 0
+    }
+    pub fn overruns(&self) -> u32 {
+        self.over
+    }
+    pub fn take(&mut self, out: &mut [u8]) -> u32 {
+        if out.len() < HALF * 2 {
+            return 0;
+        }
+        let flags = read(DMA) & 14;
+        if flags == 0 {
+            return 0;
+        }
+        if flags & 8 != 0 || flags == 6 {
+            self.over = self.over.saturating_add(1);
+            write(DMA + 4, 15);
+            return 0;
+        }
+        let start = if flags == 4 { 0 } else { HALF };
+        write(DMA + 4, flags);
+        for i in 0..HALF {
+            // SAFETY: only the half just completed is read. Discard the
+            // copy below if DMA crossed the next boundary during the copy.
+            let raw = unsafe {
+                core::ptr::read_volatile(core::ptr::addr_of!(PCM).cast::<u16>().add(start + i))
+            };
+            out[2 * i..2 * i + 2].copy_from_slice(&((raw & 4095) as i16 - 2048).to_le_bytes());
+        }
+        if self.ready() {
+            self.over = self.over.saturating_add(1);
+            return 0;
+        }
+        HALF as u32
+    }
+    pub fn stop(self) {
+        write(TIM3, 0);
+        write(ADC1 + ADC_CR2, self.cr2 & !(1 << 20));
+        write(CH1, 0);
+        write(DMA + 4, 15);
+        modify(MAP, 63, self.map);
+        modify(RCC_APBENR1, 2, 0);
+        delay_us(8);
+        write(ADC1 + ADC_CR2, self.cr2);
     }
 }

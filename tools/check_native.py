@@ -16,7 +16,7 @@ def verify(image, elf):
     if vector["sh_addr"] != start or vector["sh_size"] != 192:
         raise ValueError("Unexpected PY32F071 vector layout")
     stack, reset = struct.unpack_from("<II", image)
-    if stack != 0x20004000 or reset != symbols.get_symbol_by_name("cw_reset")[0]["st_value"]:
+    if stack != 0x20003880 or reset != symbols.get_symbol_by_name("cw_reset")[0]["st_value"]:
         raise ValueError("Stack or reset vector mismatch")
     if not reset & 1 or reset != elf["e_entry"] or not start + 192 <= reset - 1 < start + len(image):
         raise ValueError("Invalid ClearWave Thumb entry point")

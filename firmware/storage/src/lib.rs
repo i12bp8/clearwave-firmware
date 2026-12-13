@@ -334,16 +334,7 @@ pub enum BankSource {
     None,
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
-        }
-    }
-    !crc
-}
+use clearwave_ui::app::crc32;
 
 enum Copy {
     Valid { generation: u32, bank: u8 },

@@ -152,7 +152,7 @@ impl Font {
     }
 }
 
-/// Pack rows contiguously, low bit first. Only the end of a glyph
+/// Pack columns contiguously, low bit first. Only the end of a glyph
 /// needs padding, which is always transparent.
 #[derive(Clone, Copy)]
 struct Glyph<const N: usize> {
@@ -171,7 +171,7 @@ const fn glyph<const H: usize, const N: usize>(art: [&str; H]) -> Glyph<N> {
         let mut x = 0;
         while x < width {
             if row[x] == b'#' {
-                let i = y * width + x;
+                let i = x * H + y;
                 bits[i / 8] |= 1 << (i % 8);
             }
             x += 1;
@@ -666,13 +666,22 @@ const MISSING: Glyph<6> = glyph([
     ".###.", "#...#", "...#.", "..#..", "..#..", ".....", "..#..", ".....", ".....",
 ]);
 
-/// Width and the row bits of `ch` in `font`, falling back to capitals and then `?`.
+/// Width and the column bits of `ch` in `font`, falling back to capitals and then `?`.
 fn lookup(font: Font, ch: u8) -> (u8, &'static [u8]) {
     fn find<const N: usize>(
         chars: &[u8],
         glyphs: &'static [Glyph<N>],
         ch: u8,
     ) -> Option<&'static Glyph<N>> {
+        // The tiny and UI tables start with A-Z and 0-9. Big starts
+        // with 0-9. Keep the uncommon punctuation fallback compact.
+        if ch.is_ascii_digit() {
+            let base = if chars[0] == b'0' { 0 } else { 26 };
+            return glyphs.get(base + usize::from(ch - b'0'));
+        }
+        if chars[0] == b'A' && ch.is_ascii_uppercase() {
+            return glyphs.get(usize::from(ch - b'A'));
+        }
         chars
             .iter()
             .position(|&c| c == ch)
@@ -718,18 +727,24 @@ pub(crate) fn text(
     let mut cursor = x;
     for &ch in value {
         let (width, bits) = lookup(font, ch);
-        let (mut dx, mut dy) = (0, 0);
-        for &byte in bits {
-            for bit in 0..8 {
-                if byte & (1 << bit) != 0 {
-                    frame.fill(cursor + dx, y + dy, 1, 1, ink);
-                }
-                dx += 1;
-                if dx == usize::from(width) {
-                    dx = 0;
-                    dy += 1;
-                }
+        // Font fallback can select a UI glyph even for a big or tiny
+        // request. The packed array size identifies its actual height.
+        let height = match bits.len() {
+            4 => 5,
+            6 => 9,
+            _ => 15,
+        };
+        let mut packed = 0u32;
+        let mut left = 0;
+        let mut bytes = bits.iter();
+        for dx in 0..usize::from(width) {
+            while left < height {
+                packed |= u32::from(*bytes.next().unwrap()) << left;
+                left += 8;
             }
+            frame.column(cursor + dx, y, packed & ((1 << height) - 1), ink);
+            packed >>= height;
+            left -= height;
         }
         cursor += usize::from(width) + font.spacing();
     }

@@ -35,6 +35,25 @@ impl Framebuffer {
         }
     }
 
+    /// Composite one vertical glyph column, preserving transparent pixels.
+    pub(crate) fn column(&mut self, x: usize, y: usize, bits: u32, ink: bool) {
+        if x >= WIDTH || y >= HEIGHT {
+            return;
+        }
+        let mut mask = bits << (y & 7);
+        let mut at = y / 8 * WIDTH + x;
+        while mask != 0 && at < FRAME_BYTES {
+            let byte = &mut self.pages[at];
+            if ink {
+                *byte |= mask as u8;
+            } else {
+                *byte &= !(mask as u8);
+            }
+            at += WIDTH;
+            mask >>= 8;
+        }
+    }
+
     pub(crate) fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, ink: bool) {
         let right = x.saturating_add(w).min(WIDTH);
         let bottom = y.saturating_add(h).min(HEIGHT);
@@ -46,7 +65,12 @@ impl Framebuffer {
             let bottom_bit = (bottom - page * 8).min(8);
             let mask = ((1_u16 << bottom_bit) - (1_u16 << top_bit)) as u8;
             let start = page * WIDTH;
-            for byte in &mut self.pages[start + x..start + right] {
+            let span = &mut self.pages[start + x..start + right];
+            if mask == 0xff {
+                span.fill(if ink { 0xff } else { 0 });
+                continue;
+            }
+            for byte in span {
                 if ink {
                     *byte |= mask;
                 } else {
@@ -66,6 +90,23 @@ impl Default for Framebuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_pages_and_partial_edges_match_individual_pixels() {
+        for ink in [false, true] {
+            for y in 0..8 {
+                let mut frame = Framebuffer::new();
+                frame.pages.fill(if ink { 0 } else { 0xff });
+                frame.fill(3, y, 120, 25, ink);
+                for row in 0..HEIGHT {
+                    for x in 0..WIDTH {
+                        let inside = (3..123).contains(&x) && (y..y + 25).contains(&row);
+                        assert_eq!(frame.pixel(x, row), inside == ink);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn clips_edges_and_preserves_lcd_page_order() {

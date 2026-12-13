@@ -146,6 +146,33 @@ impl Ui {
         })
     }
 
+    /// The rules for an installed app's own transmission: the owner's band
+    /// profile with no way out of it, FM, battery, and a power level no higher
+    /// than the owner's Power setting or the band's limit. `level` 0 means the
+    /// owner's setting; 1-7 picks Low 1 to High.
+    pub fn app_tx_check(&self, frequency_10hz: u32, level: u8, battery_percent: u8) -> Result<TxAllowed, &'static [u8]> {
+        use crate::bandplan::{Grant, Refusal, check};
+        let plan = self.tx_plan();
+        let grant = match check(plan.region, frequency_10hz) {
+            Ok(grant) => grant,
+            Err(Refusal::NoRegion) => return Err(b"Choose a band: M 8"),
+            Err(_) => return Err(b"Not allowed on this band"),
+        };
+        if battery_percent == 0 {
+            return Err(b"Battery too low");
+        }
+        let grant = if plan.legal_limits { grant } else { Grant { max_mw: None, narrow_only: false } };
+        let wanted = match level {
+            0 => plan.level,
+            n => *LEVELS.get(usize::from(n) - 1).ok_or(b"No such power level" as &[u8])?,
+        };
+        Ok(TxAllowed {
+            frequency_10hz,
+            level: wanted.min(plan.level).within(grant),
+            narrow: grant.narrow_only,
+        })
+    }
+
     pub fn set_vox_available(&mut self, available: bool) {
         self.transmit.vox_available = available;
     }
@@ -217,5 +244,27 @@ impl Ui {
             Key::Function => self.screen = Screen::Radio,
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+
+    #[test]
+    fn app_transmissions_follow_the_owners_band_and_power() {
+        let mut ui = Ui::new(Default::default());
+        assert_eq!(ui.app_tx_check(44_600_625, 0, 80).err(), Some(&b"Choose a band: M 8"[..]));
+        ui.transmit.region = 8; // PMR446
+        let ok = ui.app_tx_check(44_600_625, 0, 80).unwrap();
+        assert!(ok.narrow && ok.level.milliwatts() <= 500, "PMR446 must stay narrow and at 500 mW");
+        assert_eq!(ui.app_tx_check(14_552_500, 0, 80).err(), Some(&b"Not allowed on this band"[..]));
+        assert_eq!(ui.app_tx_check(44_600_625, 0, 0).err(), Some(&b"Battery too low"[..]));
+        // An app cannot ask for more than the owner's Power setting.
+        ui.transmit.region = 10; // Unlock all
+        let owner = ui.tx_plan().level;
+        assert!(ui.app_tx_check(14_552_500, 7, 80).unwrap().level <= owner);
+        assert_eq!(ui.app_tx_check(14_552_500, 1, 80).unwrap().level, Level::Low1);
+        assert!(ui.app_tx_check(14_552_500, 8, 80).is_err());
     }
 }

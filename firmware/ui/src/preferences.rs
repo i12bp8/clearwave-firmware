@@ -23,16 +23,8 @@ pub enum Save {
     Failed,
 }
 
-fn crc(bytes: &[u8]) -> u32 {
-    let mut sum = !0u32;
-    for b in bytes {
-        sum ^= u32::from(*b);
-        for _ in 0..8 {
-            sum = (sum >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(sum & 1));
-        }
-    }
-    !sum
-}
+use clearwave_core::app::crc32 as crc;
+
 fn word(p: &Page, at: usize) -> u32 {
     u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]])
 }

@@ -13,10 +13,12 @@ python="$root/.reference/bench-venv/bin/python"
 [[ -x "$python" ]] || python=python3
 if [[ -d "$tools" ]]; then export PATH="$tools:$PATH"; fi
 if [[ -x tools/build_apps.sh ]]; then ./tools/build_apps.sh; fi
-# Measured with the pinned Rust 1.92.0 toolchain. Inlining small helpers
-# reduces Thumb call overhead while the large UI dispatch stays out of line.
-# Keep build paths out of public images and panic locations.
-export RUSTFLAGS="-Ctarget-cpu=cortex-m0plus -Cllvm-args=--inline-threshold=30 --remap-path-prefix=$root=/clearwave"
+# Pinned Rust 1.92.0. Outline repeated IR and run the size passes again
+# after inlining. Short, distinct source paths keep panic locations portable.
+export RUSTFLAGS="-Ctarget-cpu=cortex-m0plus -Cllvm-args=--inline-threshold=26 -Cllvm-args=--ir-outliner -Cpasses=default<Oz> --remap-path-prefix=$root=/clearwave"
+for krate in native ui core storage; do
+    export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=firmware/$krate/src=/$krate --remap-path-prefix=$root/firmware/$krate/src=/$krate"
+done
 export SOURCE_DATE_EPOCH=0
 # The transmit build first, checked on its own, then the default receive-only image.
 cargo build --locked --offline --release -p clearwave-native --target thumbv6m-none-eabi --features transmit

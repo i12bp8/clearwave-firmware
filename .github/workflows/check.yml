@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           repository: i12bp8/clearwave-apps
-          ref: 03c3b19fcafcccf46a51998d214d123644e91a52
+          ref: c456326cecbc77dbd048e38c5855894efa766a6b
           path: app-fixtures
           persist-credentials: false
       - run: |
@@ -29,8 +29,10 @@ jobs:
           python3 -m unittest discover -s tests
           bash app-fixtures/tools/build_apps.sh
           mkdir -p target/app-candidates
-          cp app-fixtures/simulator/web/apps/signal-meter.cwa target/app-candidates/
+          cp app-fixtures/target/app-candidates/*.cwa target/app-candidates/
+          cargo test --manifest-path simulator/runner/Cargo.toml --locked --offline
           bash tools/build_native.sh
+          python3 tools/check_runtime.py target/clearwave-native.bin target/thumbv6m-none-eabi/release/clearwave-native
       - name: Compare release assets with the reviewed manifest
         if: startsWith(github.ref, 'refs/tags/v')
         run: |

@@ -40,6 +40,8 @@ SPI1 = 0x40013000
 ADC1 = 0x40012400
 FLASH_CTRL = 0x40022000
 SYST_CVR = 0xE000E018
+STACK_BOTTOM, STACK_TOP = 0x20001000, 0x20003880  # firmware/native/link.x
+APP_NOTE = 0x20003FF0
 # (column, row) of each key in the matrix; column 0 is the side keys.
 KEYS = {"side1": (0, 0), "side2": (0, 1), "menu": (1, 0), "1": (1, 1), "4": (1, 2), "7": (1, 3),
         "up": (2, 0), "2": (2, 1), "5": (2, 2), "8": (2, 3), "down": (3, 0), "3": (3, 1),
@@ -272,6 +274,7 @@ class Radio:
         self.lcd_on = False
         self.lcd_commands = []
         self.lcd_bytes = 0
+        self.rssi_reads = 0
         self.frame_ticks = []
         self.frames = []  # every complete screen, captured when chip select is released
         self.data_since_release = 0
@@ -285,7 +288,18 @@ class Radio:
         self.cpu.hook_add(UC_HOOK_MEM_WRITE, self.on_reset, begin=SCB_AIRCR, end=SCB_AIRCR + 3)
         self.cpu.hook_add(UC_HOOK_MEM_READ, self.on_read, begin=0x40000000, end=0x5000FFFF)
         self.cpu.hook_add(UC_HOOK_MEM_READ, self.on_systick, begin=SYST_CVR, end=SYST_CVR + 3)
+        self.image = image
         sp, reset = struct.unpack_from("<II", image)
+        self.cpu.reg_write(UC_ARM_REG_SP, sp)
+        self.pc = reset
+
+    def warm_reset(self):
+        """Continue after a system reset request: RAM keeps its content (the
+        app-mode note lives there), the stack watermark is laid again below it."""
+        assert self.restarted, "no reset was requested"
+        self.restarted = False
+        self.cpu.mem_write(0x20000000, b"\xcc" * (APP_NOTE - 0x20000000))
+        sp, reset = struct.unpack_from("<II", self.image)
         self.cpu.reg_write(UC_ARM_REG_SP, sp)
         self.pc = reset
 
@@ -511,6 +525,13 @@ class Radio:
                         (111, 107, 103, 98, 80, 71, 58, 44, 65, 55, 37, 23, 228, 203, 181, 159))),
                 }
                 allowed[0x2a] = allowed[0x2a] + (0x6600,)
+                # An app's local beep (API level 3, Fusion BK4819_PlayTone):
+                # tone generator, AF DAC and transmit DSP only. The PLL and PA
+                # stay off, so nothing radiates; the checks below still hold.
+                for r, extra in {0x50: (0xbb20, 0x3b20), 0x47: (0x6340,), 0x70: (0xbc00,),
+                                 0x30: (0x0302,), 0x71: range(65536)}.items():
+                    if reg == r and value in extra:
+                        allowed[r] = allowed.get(r, ()) + tuple(extra) if not isinstance(extra, range) else extra
                 if self.transmit:
                     # Transmit sequence values, ClearWave transmit build only.
                     for r, extra in {0x7d: (0xe960,), 0x51: (0, 0xa033), 0x50: (0x3b18, 0xbb18),
@@ -636,6 +657,8 @@ class Radio:
                 noise, glitch = self.interference.get(self.frequency, (0, 0))
                 value = glitch if command == 0xe3 else noise
             elif command == 0xe7:
+                if self.bits == 8:
+                    self.rssi_reads += 1
                 value = self.signals.get(self.frequency, 60)
             elif command in (0xe8, 0xe9, 0xea):
                 # Detector registers: bit 15 set means nothing found.
@@ -705,13 +728,13 @@ class Radio:
     def frame(self):
         return bytes(self.cpu.mem_read(self.frame_address, 1024))
 
-    def stack_used(self, statics_end):
-        """Deepest stack use: the lowest word above the statics that was written."""
+    def stack_used(self, low=STACK_BOTTOM):
+        """Deepest stack use: the lowest written word between `low` (above the
+        app window, or above a big app's RAM image) and the stack top."""
         ram = bytes(self.cpu.mem_read(0x20000000, 0x4000))
-        start = (statics_end - 0x20000000 + 3) & ~3
-        for index in range(start, 0x4000, 4):
+        for index in range(low - 0x20000000, STACK_TOP - 0x20000000, 4):
             if ram[index:index + 4] != b"\xcc" * 4:
-                return 0x4000 - index
+                return STACK_TOP - 0x20000000 - index
         return 0
 
 
@@ -811,9 +834,7 @@ def check_installed_apps(args, image, shots, idle):
     assert radio.frequency == before + 1250, (radio.frequency, before)
     radio.press("exit", after=6_000_000)
     assert radio.frequency == before, "radio not retuned after the app"
-    with open(args.elf, "rb") as f:
-        statics_end = ELFFile(f).get_section_by_name(".symtab").get_symbol_by_name("_ebss")[0]["st_value"]
-    used, free = radio.stack_used(statics_end), 0x20004000 - statics_end
+    used, free = radio.stack_used(), STACK_TOP - STACK_BOTTOM
     assert used < free - 512, f"stack {used} B of {free} B while installing and running an app"
     print(f"Installing and running an app: deepest stack {used} B of {free} B.")
     assert not radio.violations, radio.violations
@@ -1014,6 +1035,94 @@ def with_app(name):
     flash[0x102000:0x102000+split] = data[:split]
     flash[0x103000:0x103000+len(data)-split] = data[split:]
     return flash
+
+
+def place_app(flash, slot, data):
+    """Write a package to a slot as the radio lays it out: assets after the
+    header, then the code in the code sector, or for a big app (flag 1) after
+    the assets up to the settings store and on into the code sector."""
+    assets = int.from_bytes(data[16:18], "little")
+    code = data[64 + assets:]
+    base = 0x102000 + slot * 0x2000
+    flash[base:base + 64 + assets] = data[:64 + assets]
+    if int.from_bytes(data[18:20], "little") & 1:
+        start = (0x40 + assets + 3) & ~3
+        first = min(len(code), 0xFE0 - start)
+        flash[base + start:base + start + first] = code[:first]
+        flash[base + 0x1000:base + 0x1000 + len(code) - first] = code[first:]
+    else:
+        flash[base + 0x1000:base + 0x1000 + len(code)] = code
+
+
+def check_level3_apps(args, image, transmit):
+    """Run the showcase apps on the real image. Band Scope is a big app: the
+    radio saves, restarts into app mode, runs it with its 7 KiB RAM image and
+    restarts back to the home screen. DTMF Beacon runs in place and must not
+    key up without a band (or at all on the receive-only image)."""
+    def package(name):
+        for folder in ("target/app-candidates", "target/l3"):
+            path = ROOT / folder / f"{name}.cwa"
+            if path.exists():
+                return path.read_bytes()
+        return None
+    scope, beacon = package("band-scope"), package("dtmf-beacon")
+    if not scope or not beacon:
+        print("Level 3 and 4 apps not built; skipped.")
+        return
+    assert int.from_bytes(scope[18:20], "little") == 1, "Band Scope should be a big app"
+    ram_len = int.from_bytes(scope[56:60], "little")
+    flash = fixture()
+    place_app(flash, 0, scope)
+    place_app(flash, 1, beacon)
+    radio = Radio(image, args.elf, flash)
+    radio.run(43_000_000)
+    runs = radio.cpu_symbol("CW_APP_RUNS")
+    for k in ("menu", "5", "menu"):
+        radio.press(k)
+        if radio.restarted:
+            break
+    assert radio.restarted, "the radio did not restart into app mode"
+    assert radio.cpu.mem_read(runs, 1)[0] == 0, "a big app ran in place"
+    radio.warm_reset()
+    radio.run(30_000_000)
+    assert radio.cpu.mem_read(runs, 1)[0] == 1, "Band Scope did not start in app mode"
+    assert bytes(radio.cpu.mem_read(0x20000000, 16)) != b"\xcc" * 16, "no RAM image"
+    sweeps = sum(1 for reg, _ in radio.trace if reg == 0x38)
+    radio.run(30_000_000)
+    assert sum(1 for reg, _ in radio.trace if reg == 0x38) - sweeps >= 128, "no firmware sweep"
+    screen = radio.screen()
+    assert sum(bin(b).count("1") for b in screen[128:896]) > 40, "nothing drawn"
+    used = radio.stack_used(0x20000000 + ram_len)
+    room = STACK_TOP - 0x20000000 - ram_len
+    assert used < room - 512, f"app mode stack {used} B of {room} B"
+    radio.press("exit")
+    for _ in range(20):
+        if radio.restarted:
+            break
+        radio.run(2_000_000)
+    assert radio.restarted, "the radio did not restart after the app"
+    radio.warm_reset()
+    start = radio.ticks
+    for _ in range(200):
+        radio.run(500_000)
+        if any(radio.screen()[128:896]):
+            break
+    back_ms = (radio.ticks - start) * 0.05
+    assert radio.cpu.mem_read(runs, 1)[0] == 0 and back_ms < 1000, f"slow return: {back_ms:.0f} ms"
+    radio.run(20_000_000)
+    for k in ("menu", "5", "down", "menu"):
+        radio.press(k)
+    assert not radio.restarted, "a classic app restarted the radio"
+    assert radio.cpu.mem_read(runs, 1)[0] == 1, "DTMF Beacon did not start"
+    radio.press("menu")  # start: no band is chosen, so the radio refuses
+    radio.run(30_000_000)
+    assert not radio.keyups and not radio.transmitting, "keyed up without a band"
+    radio.press("exit")
+    radio.run(10_000_000)
+    assert not radio.violations, radio.violations
+    what = "transmit" if transmit else "receive-only"
+    print(f"Apps on the {what} image: Band Scope ran in app mode with a {ram_len} B RAM image and "
+          f"{used} B of {room} B stack, back home in {back_ms:.0f} ms; DTMF Beacon refused without a band.")
 
 
 def check_receive_apps(args, image, shots, idle):
@@ -1565,10 +1674,8 @@ def main():
 
     if radio.violations:
         sys.exit("Safety violations: " + "; ".join(sorted(set(radio.violations))))
-    with open(args.elf, "rb") as f:
-        statics_end = ELFFile(f).get_section_by_name(".symtab").get_symbol_by_name("_ebss")[0]["st_value"]
-    used = radio.stack_used(statics_end)
-    free = 0x20004000 - statics_end
+    used = radio.stack_used()
+    free = STACK_TOP - STACK_BOTTOM
     assert used < free - 512, f"stack {used} B is too close to the statics"
 
     def check_boot(flash, status, config=b""):
@@ -1759,6 +1866,18 @@ def main():
     fast_rate, fast = scan_rate(True)
     normal_rate, _ = scan_rate(False)
     assert fast_rate >= 5 * normal_rate, (fast_rate, normal_rate)
+    # Start a separate trace at scan entry so the comparison always starts
+    # at the same channel, independent of the quiet throughput test.
+    candidate = Radio(image, args.elf, fixture())
+    candidate.run(43_000_000)
+    candidate.press("side1")
+    candidate.press("side1")
+    candidate.signals = {14625000: 165}
+    candidate.rssi_reads = 0
+    candidate.run(60_000_000)
+    assert candidate.frequency == 14625000 and candidate.speaker
+    assert 0 < candidate.rssi_reads <= 100, candidate.rssi_reads
+    print(f"Fast scan acquisition and hold: {candidate.rssi_reads} RSSI reads.")
     fast.signals = {14625000: 165}
     fast.run(60_000_000)
     assert fast.frequency == 14625000 and fast.speaker, "fast scan missed a signal"
@@ -1856,6 +1975,7 @@ def main():
     check_stock(args, image)
     check_receive_apps(args, image, shots, idle)
     check_installed_apps(args, image, shots, idle)
+    check_level3_apps(args, image, False)
 
     tone = Radio(image, args.elf, fixture())
     tone.run(43_000_000)
@@ -2069,6 +2189,7 @@ def check_transmit(args):
     check_busy_tx_settings(image, args.elf, idle)
     check_receive_apps(args, image, {}, idle)
     check_installed_apps(args, image, {}, idle)
+    check_level3_apps(args, image, True)
 
     def hold(test, seconds=1):
         test.ptt = True

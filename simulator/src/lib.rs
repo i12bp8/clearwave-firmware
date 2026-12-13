@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #![cfg_attr(target_arch = "wasm32", no_std)]
 #![cfg(any(test, target_arch = "wasm32"))]
+mod app;
 #[cfg(target_arch = "wasm32")]
 mod script;
 use clearwave_ui::{
@@ -96,11 +97,18 @@ struct Simulator {
     watch_since: u32,
     origin: Option<Vfo<'static>>,
     radio: RadioView<'static>,
+    /// Apps in the simulated flash, and the one running.
+    apps: app::Library,
+    running: Option<app::Machine>,
+    now: u32,
 }
 
 impl Simulator {
     const fn new() -> Self {
         Self {
+            apps: app::Library::new(),
+            running: None,
+            now: 0,
             catalog: SampleChannels(0),
             ptt: clearwave_ui::ptt::Ptt::new(),
             trigger: clearwave_ui::ptt::Trigger::new(),
@@ -149,7 +157,40 @@ impl Simulator {
         }
     }
 
+    /// List the simulated flash in the Apps menu.
+    fn refresh_apps(&mut self) {
+        let len = self.apps.len;
+        self.ui.refresh_installed(|slots| {
+            for (i, slot) in slots.iter_mut().enumerate().take(len) {
+                *slot = i as u8;
+            }
+            (len, app::MAX_APPS)
+        });
+    }
+
+    fn app_key(&mut self, code: u32) -> bool {
+        let Some(machine) = self.running.as_mut() else {
+            return false;
+        };
+        let key = match code {
+            0..=9 => 10 + code as u8,
+            10..=17 => code as u8 - 9,
+            _ => return true,
+        };
+        if machine.state == app::State::Stopped {
+            if key == 2 {
+                self.running = None;
+            }
+        } else {
+            machine.press(key);
+        }
+        true
+    }
+
     fn key(&mut self, code: u32) -> bool {
+        if self.running.is_some() {
+            return self.app_key(code);
+        }
         if matches!(self.ptt.state(), clearwave_ui::ptt::State::Active(_)) && !self.held {
             if code == 11 {
                 self.trigger = clearwave_ui::ptt::Trigger::new();
@@ -211,6 +252,27 @@ impl Simulator {
     }
 
     fn tick(&mut self, now: u32) -> bool {
+        self.now = now;
+        if let Some(machine) = self.running.as_mut() {
+            let input = app::Inputs {
+                now,
+                signal: self.radio.vfo_a.signal_segments,
+                battery: self.radio.battery_percent,
+                tx_region: self.ui.tx_plan().region,
+                tx_timeout_ms: self.ui.tx_plan().timeout_ms,
+            };
+            machine.run(&mut self.apps, &mut self.frame, input);
+            let shown = core::mem::take(&mut machine.presented);
+            if machine.state == app::State::Finished {
+                if self.apps.header(machine.slot).is_some_and(|h| h.big()) {
+                    self.apps.services = clearwave_ui::app::runtime::Services::new();
+                }
+                // As on the radio, the Apps menu comes back.
+                self.running = None;
+                return true;
+            }
+            return shown;
+        }
         let mut dirty = self.ui.tick(now);
         // The same transmit rules as the radio; the simulator has no RF.
         let vfo = self.radio.vfo_a;
@@ -299,7 +361,14 @@ impl Simulator {
             ) => self.ui.edit_result(false),
             // The simulator has no FM receiver; the screen still works.
             // The simulator has no flash slots: installed apps run on a radio.
-            Some(RadioRequest::InstallApp(_) | RadioRequest::LaunchApp(_)) => {}
+            Some(RadioRequest::InstallApp(_)) => {}
+            Some(RadioRequest::LaunchApp(slot)) => {
+                let (frequency, now) = (radio.vfo_a.frequency_10hz, self.now);
+                if self.apps.header(slot).is_some_and(|h| h.big()) {
+                    self.apps.services = clearwave_ui::app::runtime::Services::new();
+                }
+                self.running = app::Machine::launch(&self.apps, slot, now, frequency);
+            }
             Some(RadioRequest::SelectBank(bank)) => {
                 self.catalog = SampleChannels(bank);
                 radio.vfo_a.name = b"";
@@ -385,6 +454,14 @@ impl Simulator {
     }
 
     fn render(&mut self) {
+        if self.running.is_some() {
+            // The app owns the display until it returns.
+            return;
+        }
+        if self.ui.screen() == clearwave_ui::Screen::Apps {
+            let apps = &self.apps;
+            self.ui.load_app_labels(|slot| apps.title(slot));
+        }
         if self.held || matches!(self.ptt.state(), clearwave_ui::ptt::State::Active(_)) {
             let (power, why) = match self.tx {
                 Ok(g) => (g.level.label(), b"" as &[u8]),
@@ -532,7 +609,60 @@ mod wasm {
     #[unsafe(no_mangle)]
     pub extern "C" fn cw_reset() {
         // SAFETY: the single-threaded Wasm export has exclusive access.
-        unsafe { *SIM.0.get() = Simulator::new() };
+        let sim = unsafe { &mut *SIM.0.get() };
+        // Installed apps survive a reset, as on the radio.
+        let apps = core::mem::replace(&mut sim.apps, super::app::Library::new());
+        *sim = Simulator::new();
+        sim.apps = apps;
+        sim.apps.services = clearwave_ui::app::runtime::Services::new();
+        sim.refresh_apps();
+    }
+
+    /// Room for one .cwa package; call cw_app_add with its length after copying.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn cw_app_buffer() -> *mut u8 {
+        // SAFETY: no borrow is retained by the host across another export.
+        unsafe { (*SIM.0.get()).apps.staging() }
+    }
+
+    /// Open the app in `slot` from the Apps menu, as M on the radio would.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn cw_app_launch(slot: u32) -> bool {
+        // SAFETY: the single-threaded Wasm export has exclusive access.
+        let sim = unsafe { &mut *SIM.0.get() };
+        if slot as usize >= sim.apps.len {
+            return false;
+        }
+        sim.apply(Some(clearwave_ui::RadioRequest::LaunchApp(slot as u8)));
+        sim.running.is_some()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn cw_app_stat(index: u32) -> u32 {
+        // SAFETY: shared access during this synchronous export.
+        let sim = unsafe { &*SIM.0.get() };
+        let Some(m) = sim.running.as_ref() else { return 0 };
+        match index {
+            0 => u32::from(m.slot) + 1,
+            1..=5 => m.profile()[index as usize - 1],
+            6 => sim.apps.header(m.slot).map_or(0, |h| h.code_len),
+            _ => 0,
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn cw_app_count() -> u32 {
+        // SAFETY: shared access during this synchronous export.
+        unsafe { (*SIM.0.get()).apps.len as u32 }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn cw_app_add(len: u32) -> bool {
+        // SAFETY: the single-threaded Wasm export has exclusive access.
+        let sim = unsafe { &mut *SIM.0.get() };
+        let ok = sim.apps.add(len as usize);
+        sim.refresh_apps();
+        ok
     }
 
     #[unsafe(no_mangle)]
@@ -543,6 +673,16 @@ mod wasm {
         // SAFETY: shared access during this synchronous export.
         if unsafe { (*SIM.0.get()).held } {
             return 120;
+        }
+        // SAFETY: shared access during this synchronous export.
+        if let Some(app) = unsafe { (*SIM.0.get()).running.as_ref() } {
+            return if app.state == super::app::State::Stopped {
+                141
+            } else if app.tx.on_air {
+                142
+            } else {
+                140
+            };
         }
         if ui.locked() {
             return if ui.unlock_pending() { 80 } else { 70 };
@@ -814,4 +954,149 @@ fn virtual_ptt_follows_the_radio_transmit_rules() {
     sim.held = true;
     sim.tick(60_100);
     assert_eq!(sim.ptt.state(), State::Blocked);
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+
+    fn text(frame: &Framebuffer) -> usize {
+        frame.pages().iter().map(|b| b.count_ones() as usize).sum()
+    }
+
+    /// Runs the packaged FM Radio, when a build has staged it.
+    #[test]
+    fn installed_fm_radio_runs_scans_and_returns_to_apps() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../target/clearwave-simulator/apps/fm-radio.cwa"
+        );
+        let Ok(package) = std::fs::read(path) else {
+            eprintln!("skipped: {path} not built");
+            return;
+        };
+        let mut sim = Simulator::new();
+        let len = package.len();
+        unsafe { core::ptr::copy_nonoverlapping(package.as_ptr(), sim.apps.staging(), len) };
+        assert!(sim.apps.add(len), "the package was refused");
+        sim.refresh_apps();
+        let mut now = 1_000;
+        sim.tick(now);
+        for code in [10, 5] {
+            sim.key(code);
+        }
+        sim.render();
+        assert_eq!(sim.ui.installed(), &[0]);
+        sim.key(10);
+        assert!(sim.running.is_some(), "M did not launch the app");
+        for _ in 0..50 {
+            now += 20;
+            sim.tick(now);
+        }
+        assert_eq!(sim.running.as_ref().unwrap().state, app::State::Running);
+        assert!(text(&sim.frame) > 50, "the app drew nothing");
+        // Side 2 scans the band and plays the strongest station.
+        sim.key(17);
+        for _ in 0..4500 {
+            now += 20;
+            sim.tick(now);
+        }
+        let m = sim.running.as_ref().unwrap();
+        assert_eq!(m.state, app::State::Running, "the app stopped");
+        assert!(
+            app::FM_STATIONS.contains(&m.fm_station()),
+            "scan landed on {}",
+            m.fm_station()
+        );
+        sim.key(11);
+        for _ in 0..100 {
+            now += 20;
+            sim.tick(now);
+        }
+        assert!(sim.running.is_none(), "EXIT did not leave the app");
+        assert_eq!(sim.ui.screen(), clearwave_ui::Screen::Apps);
+    }
+}
+
+#[cfg(test)]
+mod level3_tests {
+    use super::*;
+    use clearwave_ui::bandplan::Region;
+
+    fn load(path: &str) -> Option<app::Library> {
+        let package = std::fs::read(path).ok()?;
+        let mut lib = app::Library::new();
+        unsafe { core::ptr::copy_nonoverlapping(package.as_ptr(), lib.staging(), package.len()) };
+        assert!(lib.add(package.len()), "{path} was refused");
+        Some(lib)
+    }
+
+    fn input(now: u32, region: Region) -> app::Inputs {
+        app::Inputs { now, signal: 6, battery: 80, tx_region: region, tx_timeout_ms: 60_000 }
+    }
+
+    fn lit(frame: &Framebuffer, pages: core::ops::Range<usize>) -> usize {
+        frame.pages()[pages.start * 128..pages.end * 128].iter().map(|b| b.count_ones() as usize).sum()
+    }
+
+    #[test]
+    fn band_scope_sweeps_and_draws_a_waterfall() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/l3/band-scope.cwa");
+        let Some(mut lib) = load(path) else { return eprintln!("skipped: {path} not built") };
+        let mut frame = Framebuffer::new();
+        let mut m = app::Machine::launch(&lib, 0, 0, 14_552_500).unwrap();
+        for t in 1..=60 {
+            m.run(&mut lib, &mut frame, input(t * 50, Region::None));
+        }
+        assert_eq!(m.state, app::State::Running, "stopped at {:#x}", m.fault);
+        assert!(lit(&frame, 1..4) > 20, "no spectrum bars");
+        assert!(lit(&frame, 4..7) > 10, "no waterfall");
+        m.press(2); // EXIT
+        for t in 61..=80 {
+            m.run(&mut lib, &mut frame, input(t * 50, Region::None));
+        }
+        assert_eq!(m.state, app::State::Finished, "EXIT did not close it");
+    }
+
+    #[test]
+    fn beacon_asks_the_owner_then_transmits_within_the_band() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/l3/dtmf-beacon.cwa");
+        let Some(mut lib) = load(path) else { return eprintln!("skipped: {path} not built") };
+        let mut frame = Framebuffer::new();
+        let mut now = 0;
+        let mut step = |m: &mut app::Machine, lib: &mut app::Library, frame: &mut Framebuffer, region| {
+            now += 20;
+            m.run(lib, frame, input(now, region));
+        };
+        // On PMR446 the owner allows it: it keys up.
+        let mut m = app::Machine::launch(&lib, 0, 0, 44_600_625).unwrap();
+        for _ in 0..20 {
+            step(&mut m, &mut lib, &mut frame, Region::Pmr446);
+        }
+        m.press(1); // M: start
+        for _ in 0..20 {
+            step(&mut m, &mut lib, &mut frame, Region::Pmr446);
+        }
+        let prompt = frame.pages().iter().map(|b| b.count_ones()).sum::<u32>();
+        assert!(prompt > 50 && !m.tx.on_air, "no owner prompt before transmitting");
+        m.press(1); // M: allow
+        let mut keyed = false;
+        for _ in 0..100 {
+            step(&mut m, &mut lib, &mut frame, Region::Pmr446);
+            keyed |= m.tx.on_air;
+        }
+        assert!(keyed, "the beacon never keyed up ({:?}, fault {:#x})", m.state, m.fault);
+        // Outside the owner's band profile it is refused and stops.
+        let mut m = app::Machine::launch(&lib, 0, 0, 14_552_500).unwrap();
+        for k in [None, Some(1), None, Some(1)] {
+            if let Some(k) = k {
+                m.press(k);
+            }
+            for _ in 0..20 {
+                step(&mut m, &mut lib, &mut frame, Region::Pmr446);
+                assert!(!m.tx.on_air, "keyed outside the band");
+            }
+        }
+        assert_eq!(m.state, app::State::Running);
+    }
 }

@@ -52,16 +52,7 @@ pub fn editable(bank_base: u32, target: u32) -> bool {
 
 const PAGE: usize = 256;
 
-/// CRC-32 (the same as `crc32`), fed page by page.
-fn crc_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
-        }
-    }
-    crc
-}
+use clearwave_ui::app::crc32_update as crc_update;
 
 /// Erase `to` and copy the sector at `from` into it, one 256-byte page at a
 /// time, replacing `patch.1` at sector offset `patch.0`. Each page is read

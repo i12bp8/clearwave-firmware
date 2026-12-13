@@ -14,6 +14,15 @@ pub fn draw_text(frame: &mut Framebuffer, x: usize, y: usize, font: u8, text: &[
     };
     art::text(frame, font, x, y, text, ink)
 }
+/// Width in pixels of `text` in `font`, without trailing spacing.
+pub fn text_width(font: u8, text: &[u8]) -> usize {
+    let font = match font {
+        0 => art::Font::Tiny,
+        2 => art::Font::Big,
+        _ => art::Font::Ui,
+    };
+    art::measure(font, text)
+}
 /// Fill a rectangle for installed apps; ink true is black.
 pub fn fill_rect(frame: &mut Framebuffer, x: usize, y: usize, w: usize, h: usize, ink: bool) {
     frame.fill(x, y, w, h, ink);

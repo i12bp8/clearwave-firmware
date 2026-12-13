@@ -80,6 +80,8 @@ mod tests {
             entry: 0,
             name,
             version: *b"1.0\0\0\0\0\0",
+            flags: 0,
+            ram_len: 0,
         }
         .encode();
         assert!(removable(Slot::classify(&cw)));
