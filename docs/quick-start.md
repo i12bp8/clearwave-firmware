@@ -1,12 +1,18 @@
 # Getting started
 
-ClearWave is experimental open-source firmware for the **Quansheng UV-K5(8) V3** with a PY32F071. Try the [simulator](https://i12bp8.github.io/clearwave-site/) first. The four named channels and signal readings are examples. Nothing in the simulator connects to your radio.
+ClearWave is open-source software for the **Quansheng UV-K5(8) V3**. The base firmware handles everyday tuning, channels and scanning. You can add community apps later.
 
-## Where should I start?
+## Choose where to start
 
-- **Exploring the radio** — try the channel and scan exercises below. Use the on-screen buttons or a keyboard.
-- **Coming from another firmware** — read [Connect a radio](lab.md) before opening the installer. Remote needs ClearWave on the radio.
-- **Building an app** — follow [Build an app](apps.md) to run Channel Scout with simulated signals. No cable required.
+- **Just looking?** Try the [simulator](https://i12bp8.github.io/clearwave-site/). Its four sample channels and signals run in your browser. Nothing connects to your radio.
+- **Ready to install?** Read [Check and install](lab.md) before connecting a cable. You’ll need the correct board, a backup and a recovery plan.
+- **Already running ClearWave?** [Add FM Radio](install-apps.md) or [build your own app](apps.md).
+
+## Three keys to remember
+
+**M** opens the menu and confirms a choice. **EXIT** goes back. **F** brings you home from a menu. When you see **M 5**, press M first, release it, then press 5.
+
+A frequency is a place on the dial. A channel is a saved frequency with a name and settings. A scan checks several places in turn and pauses when it hears activity.
 
 ## Find your first channel
 
@@ -33,31 +39,17 @@ To scan part of a band, choose **Custom range**. Enter **145500** and press **M*
 
 Press **F** to open Tune. Choose **Step** with **↓**, then press **M**. Use **↑** or **↓** and press **M** to apply. Press **EXIT** while editing to discard a change. **F** returns home from menus.
 
-Press **M** then **0** to switch between two tuning positions, A and B. **M** then **3** opens Settings for Dual or Full Watch, screen polarity, backlight timeout and scan resume delay. Changes last for the current session.
+Press **M** then **0** to switch between two tuning positions, A and B. **M** then **3** opens Settings for Dual or Full Watch, screen polarity, backlight timeout and scan resume delay. In the simulator, use Save settings to keep your preferences.
 
-## Try an app
+## Find installed apps
 
-Press **M 5** for Apps. Try **✱** to switch groups or use the arrows to browse. Type **08** from any group to open Stopwatch. **M** starts or pauses it. Press **0** while paused to reset. **EXIT** closes the app and returns to Apps. Press **1** to preview matching apps, then **0** for Counter.
-
-## Find a nearby signal
-
-Press **M 5 01** for Spectrum. The receiver goes quiet while it samples 31 frequencies around your station using your tuning step. Let it sweep, then press **✱** to freeze on the strongest sampled peak. Use the arrows to move the cursor. **M** tunes there, **✱** resumes and **EXIT** restores your station.
-
-## Return to something you heard
-
-Press **M 5 03** for Last heard. Use the arrows to review up to 32 recent detections and press **M** to listen. The list pauses while you read it. Noise can trigger a detection. Monitor and Spectrum are excluded. Press **✱** to filter by memory, frequency, signal strength or this session.
-
-## Set a countdown while listening
-
-Press **M 5 09**. Enter minutes and seconds, for example **130** for one minute and thirty seconds. Press **M** to start or pause. Press **F** to keep listening while the timer runs. A dot in Apps marks a minimized tool. Reopen it with the same shortcut.
-
-When time is up, Home shows a silent notice. Press **EXIT** on Home to clear it or reopen Countdown and press **M** to repeat. **EXIT** inside an app closes it. Countdown, Stopwatch and Counter keep their state when minimized until power off.
+Press **M 5**. A new radio shows *Install apps from Lab*. Follow [Add FM Radio](install-apps.md) to fill your first slot. Only installed packages appear on the radio. **M 6** opens Channel bank.
 
 ## Keep simulator settings
 
 Open Keyboard & simulator controls and choose **Save settings**. The browser keeps two local copies so a damaged save can fall back to the previous one. Reset reloads saved preferences. Forget settings clears both copies and returns to defaults.
 
-The simulator saves display, light, keypad, squelch, watch, scan options, custom range and favorites. A changed channel identity invalidates its pin. The newest 12 detections are saved with your preferences. Bank selection, current tuning and running timers are temporary. This browser control never writes to the connected radio.
+The simulator saves display, light, keypad, squelch, watch, scan options, custom range and favorites. A changed channel identity invalidates its pin. The newest 12 detections are saved with your preferences. Bank selection and current tuning are temporary. This browser control never writes to the connected radio.
 
 ## Preview push to talk
 

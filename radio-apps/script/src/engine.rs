@@ -6,7 +6,12 @@ pub trait Device {
     fn fetch(&self, offset: u16, line: &mut [u8; 32]) -> bool;
     fn clear(&mut self);
     fn text(&mut self, x: u8, y: u8, text: &[u8]);
-    fn bar(&mut self, x: u8, y: u8, width: u8);
+    fn tiny(&mut self, x: u8, y: u8, text: &[u8]);
+    fn rect(&mut self, x: u8, y: u8, w: u8, h: u8);
+    /// Only the browser preview provides an in-memory peer.
+    fn simulate(&mut self, _op: u8, _text: &[u8]) -> bool {
+        false
+    }
     fn tune(&mut self, frequency: u32) -> bool;
     fn strength(&self) -> u32;
     fn sound(&mut self, on: bool);
@@ -16,6 +21,7 @@ pub struct Machine {
     pc: u16,
     vars: [u32; 8],
     home: u32,
+    history: [u8; 64],
 }
 
 impl Machine {
@@ -24,6 +30,7 @@ impl Machine {
             pc: 0,
             vars: [0; 8],
             home,
+            history: [0; 64],
         }
     }
 
@@ -67,21 +74,30 @@ impl Machine {
                 10 => *v = device.strength(),
                 11 => device.sound(value == 1),
                 12 => device.clear(),
-                13 => {
+                13 | 18 | 21 | 22 => {
                     let Some(text) = line.get(8..8 + usize::from(a)) else {
                         return 0;
                     };
-                    device.text(x, y, text);
+                    match op {
+                        13 => device.text(x, y, text),
+                        18 => device.tiny(x, y, text),
+                        _ if device.simulate(op, text) => {}
+                        _ => return 0,
+                    }
                 }
-                14 => {
+                14 | 19 => {
                     let mut n = *v;
-                    let mut buf = [0; 10];
-                    let mut i = 10;
+                    let mut buf = [0; 11];
+                    let mut i = 11;
                     loop {
                         i -= 1;
                         buf[i] = b'0' + (n % 10) as u8;
                         n /= 10;
-                        if n == 0 {
+                        if op == 19 && i == 6 {
+                            i -= 1;
+                            buf[i] = b'.';
+                        }
+                        if n == 0 && (op == 14 || i < 5) {
                             break;
                         }
                     }
@@ -89,9 +105,21 @@ impl Machine {
                 }
                 15 => {
                     let span = u32::from(128u8.saturating_sub(x));
-                    device.bar(x, y, (((*v).min(511) * span + 255) / 511) as u8);
+                    device.rect(x, y, (((*v).min(511) * span + 255) / 511) as u8, 4);
                 }
                 16 => return value.clamp(20, 2000),
+                17 if a > 0 && b > 0 && x.saturating_add(a) <= 128 && y.saturating_add(b) <= 64 => {
+                    device.rect(x, y, a, b)
+                }
+                20 if y <= 48 => {
+                    self.history.copy_within(1.., 0);
+                    self.history[63] = ((*v).min(511).div_ceil(32)) as u8;
+                    for (i, &height) in self.history.iter().enumerate() {
+                        if height > 0 {
+                            device.rect(i as u8 * 2, y + 16 - height, 1, height);
+                        }
+                    }
+                }
                 _ => return 0,
             }
         }

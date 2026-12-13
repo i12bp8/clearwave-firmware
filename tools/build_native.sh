@@ -12,13 +12,18 @@ tools="$root/.reference/arm-gnu-toolchain-13.3.rel1-x86_64-arm-none-eabi/bin"
 python="$root/.reference/bench-venv/bin/python"
 [[ -x "$python" ]] || python=python3
 if [[ -d "$tools" ]]; then export PATH="$tools:$PATH"; fi
+if [[ -x tools/build_apps.sh ]]; then ./tools/build_apps.sh; fi
+# Measured with the pinned Rust 1.92.0 toolchain. Inlining small helpers
+# reduces Thumb call overhead while the large UI dispatch stays out of line.
 # Keep build paths out of public images and panic locations.
-export RUSTFLAGS="-Ctarget-cpu=cortex-m0plus --remap-path-prefix=$root=/clearwave"
+export RUSTFLAGS="-Ctarget-cpu=cortex-m0plus -Cllvm-args=--inline-threshold=30 --remap-path-prefix=$root=/clearwave"
 export SOURCE_DATE_EPOCH=0
 # The transmit build first, checked on its own, then the default receive-only image.
 cargo build --locked --offline --release -p clearwave-native --target thumbv6m-none-eabi --features transmit
 cp target/thumbv6m-none-eabi/release/clearwave-native target/clearwave-native-tx.elf
 arm-none-eabi-objcopy -O binary target/clearwave-native-tx.elf target/clearwave-native-tx.bin
+"$python" tools/check_native.py target/clearwave-native-tx.bin target/clearwave-native-tx.elf
+"$python" tools/check_native_memory.py target/clearwave-native-tx.bin target/clearwave-native-tx.elf
 "$python" tools/emulate_native.py target/clearwave-native-tx.bin target/clearwave-native-tx.elf --transmit --save target/native-screens
 cargo build --locked --offline --release -p clearwave-native --target thumbv6m-none-eabi
 env -u RUSTFLAGS cargo build --locked --offline -p clearwave-storage --example storage_screen
@@ -26,6 +31,7 @@ elf=target/thumbv6m-none-eabi/release/clearwave-native
 out=target/clearwave-native.bin
 arm-none-eabi-objcopy -O binary "$elf" "$out"
 "$python" tools/check_native.py "$out" "$elf"
+"$python" tools/check_native_memory.py "$out" "$elf"
 arm-none-eabi-size "$elf"
 sha256sum "$out"
 "$python" tools/emulate_native.py "$out" "$elf" --save target/native-screens "$@"

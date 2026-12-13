@@ -369,6 +369,8 @@ impl Install {
 
 /// What the API functions reach while an app runs. Set by [`launch`] only.
 struct Context {
+    ui: *mut clearwave_ui::Ui,
+    broadcast: bool,
     base: u32,
     asset_len: u16,
     frequency: u32,
@@ -441,7 +443,7 @@ extern "C" fn present() {
 /// Receive only: the API has no transmit call, and the band plan's receive
 /// range applies.
 extern "C" fn tune(frequency_10hz: u32, modulation: u8) -> bool {
-    if !(1_800_000..=130_000_000).contains(&frequency_10hz) {
+    if context().broadcast || !(1_800_000..=130_000_000).contains(&frequency_10hz) {
         return false;
     }
     let mode = match modulation {
@@ -451,7 +453,15 @@ extern "C" fn tune(frequency_10hz: u32, modulation: u8) -> bool {
         _ => return false,
     };
     let c = context();
-    c.rx = Some(Receiver::tune(0, frequency_10hz, mode, false, Default::default(), board::millis()));
+    c.rx = Some(Receiver::tune(
+        0,
+        frequency_10hz,
+        mode,
+        false,
+        Default::default(),
+        clearwave_storage::SQUELCH_OPEN,
+        board::millis(),
+    ));
     // Decoder profiles route audio to PA4 with the amplifier still off.
     // Receiver::tune resets all four registers on a channel change or exit.
     match modulation {
@@ -543,6 +553,35 @@ extern "C" fn frequency() -> u32 {
     context().frequency
 }
 
+extern "C" fn broadcast(tenths: u16, audible: bool) {
+    if !(875..=1080).contains(&tenths) { return; }
+    board::clear(crate::regs::GPIOA, receive::SPEAKER);
+    let c = context();
+    if c.broadcast {
+        crate::bk1080::tune(tenths);
+    } else {
+        c.rx = None;
+        receive::sleep();
+        crate::bk1080::on(tenths);
+        c.broadcast = true;
+    }
+    if audible { board::set(crate::regs::GPIOA, receive::SPEAKER); }
+}
+
+extern "C" fn broadcast_locked() -> bool {
+    context().broadcast && crate::bk1080::locked()
+}
+
+extern "C" fn activity(index: u8) -> u32 {
+    // SAFETY: the foreground app has exclusive access until it returns.
+    unsafe { (*context().ui).activity(index.into()).unwrap_or(0) }
+}
+
+extern "C" fn review_import() {
+    // The host handles consent after the foreground app returns.
+    unsafe { (*context().ui).review_import() }
+}
+
 static API: Api = Api {
     level: app::API_LEVEL,
     reserved: 0,
@@ -563,6 +602,10 @@ static API: Api = Api {
     store_load,
     store_save,
     frequency,
+    broadcast,
+    broadcast_locked,
+    activity,
+    review_import,
 };
 
 /// Exposed for the emulator: the slot of the app last started, 0xFF for none.
@@ -578,6 +621,7 @@ pub fn launch(
     frame: &mut Framebuffer,
     display: &mut Display,
     frequency: u32,
+    ui: &mut clearwave_ui::Ui,
 ) -> bool {
     if slot >= SLOTS {
         return false;
@@ -606,13 +650,15 @@ pub fn launch(
     // SAFETY: single main thread; cleared again before returning.
     unsafe {
         *core::ptr::addr_of_mut!(CONTEXT) = Some(Context {
+            ui,
+            broadcast: false,
             base,
             asset_len: header.asset_len,
             frequency,
             storage,
             frame,
             display,
-            keys: Keys::default(),
+            keys: Keys::after_launch(keypad::scan()),
             rx: None,
             tap: None,
         });
@@ -624,6 +670,7 @@ pub fn launch(
     entry(&API);
     audio_close();
     board::clear(crate::regs::GPIOA, receive::SPEAKER);
+    if context().broadcast { crate::bk1080::off(); }
     unsafe { *core::ptr::addr_of_mut!(CONTEXT) = None };
     true
 }

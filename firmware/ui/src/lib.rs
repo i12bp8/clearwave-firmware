@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #![no_std]
 
-use clearwave_apps::{App, Event, NAMES, Running};
 
 mod art;
 
@@ -20,13 +19,11 @@ pub fn fill_rect(frame: &mut Framebuffer, x: usize, y: usize, w: usize, h: usize
     frame.fill(x, y, w, h, ink);
 }
 
-mod broadcast;
 mod discovery;
 mod editor;
 mod installed;
 pub use installed::MAX_INSTALLED;
 mod framebuffer;
-mod instruments;
 mod keys;
 mod lab;
 mod power;
@@ -66,9 +63,7 @@ pub enum Screen {
     Transmit,
     Sound,
     Edit,
-    Fm,
     Install,
-    Instrument,
     Cable,
     About,
     Channels,
@@ -78,9 +73,8 @@ pub enum Screen {
     Range,
     Scanning,
     Apps,
-    App,
-    Spectrum,
-    Heard,
+    /// First-start welcome: wipe to a clean ClearWave layout after M.
+    Setup,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -127,8 +121,6 @@ pub enum RadioRequest {
     SetScanList(u8),
     /// Delete the active side's channel.
     DeleteChannel,
-    /// FM broadcast radio on, in 100 kHz units (875–1080), or off.
-    FmRadio(Option<u16>),
     /// The owner approved (true) or refused an app install offered by the Lab.
     InstallApp(bool),
     /// Run the installed app in this flash slot.
@@ -340,21 +332,6 @@ const DISPLAY_ROWS: usize = 12;
 /// Backlight brightness steps, 1–10 (Fusion's dimming table).
 pub const BRIGHTNESS_STEPS: usize = 10;
 
-// Global keypad codes follow display order. SDK additions append after the
-// built-ins so they never renumber a saved shortcut.
-const BUILTINS: [usize; 11] = [2, 5, 3, 6, 7, 8, 9, 0, 4, 1, 10];
-const APP_COUNT: usize = NAMES.len() + 8;
-const _: () = assert!(APP_COUNT >= BUILTINS.len() && APP_COUNT <= 99);
-fn app_id(pos: usize) -> usize {
-    BUILTINS.get(pos).copied().unwrap_or(pos)
-}
-fn app_position(id: usize) -> usize {
-    BUILTINS.iter().position(|&i| i == id).unwrap_or(id)
-}
-const GROUP_START: [usize; 4] = [0, 4, 7, APP_COUNT];
-fn app_group(pos: usize) -> usize {
-    GROUP_START.partition_point(|&start| start <= pos) - 1
-}
 fn matching_apps(first: u8, total: usize) -> core::ops::Range<usize> {
     let tens = usize::from(first) * 10;
     tens.saturating_sub(1).min(total)..(tens + 9).min(total)
@@ -366,36 +343,7 @@ enum AppInput {
     First(u8),
     Invalid,
 }
-fn app_name(index: usize) -> &'static [u8] {
-    match index {
-        2 => b"Spectrum",
-        3 => b"Last heard",
-        5 => b"FM radio",
-        6 => b"Fox Hunt",
-        7 => b"CW reader",
-        8 => b"APRS RX",
-        9 => b"DTMF reader",
-        10 => b"Cable import",
-        _ => NAMES[app_slot(index)],
-    }
-}
-fn is_tool(index: usize) -> bool {
-    matches!(index, 2 | 3 | 5..=10)
-}
-fn app_slot(index: usize) -> usize {
-    if index >= 11 {
-        index - 8
-    } else if index >= 4 {
-        index - 2
-    } else {
-        index
-    }
-}
-
-const _: () = assert!(core::mem::size_of::<Option<Running>>() * (NAMES.len() + 1) <= 512);
-
 pub struct Ui {
-    center: u32,
     discovery: discovery::Discovery,
     screen: Screen,
     launcher: usize,
@@ -407,7 +355,6 @@ pub struct Ui {
     sound: sound::SoundPage,
     editor: editor::Editor,
     installed: installed::Installed,
-    fm: broadcast::Broadcast,
     /// The host was built with the transmitter driver.
     transmit_build: bool,
     /// Backlight brightness, 1–10.
@@ -417,11 +364,11 @@ pub struct Ui {
     scan: scan::Scan,
     app_index: usize,
     app_input: AppInput,
-    instruments: instruments::Instruments,
     cable: u8,
     cable_at: u32,
-    app: Option<Running>,
-    parked: [Option<Running>; NAMES.len()],
+    /// Setup: 0 asking, 1 M pressed (host starts), 2 working, 3 stopped.
+    setup: u8,
+    setup_progress: u8,
     now: u32,
     shortcut: bool,
     channel: usize,
@@ -443,7 +390,6 @@ pub struct Ui {
 impl Ui {
     pub const fn new(settings: DisplaySettings) -> Self {
         Self {
-            center: 14_552_500,
             discovery: discovery::Discovery::new(),
             screen: Screen::Radio,
             launcher: 0,
@@ -455,18 +401,16 @@ impl Ui {
             sound: sound::SoundPage::new(),
             editor: editor::Editor::new(),
             installed: installed::Installed::new(),
-            fm: broadcast::Broadcast::new(),
             transmit_build: false,
             brightness: 10,
             back: Screen::Radio,
             scan: scan::Scan::new(),
-            app_index: 2,
+            app_index: 0,
             app_input: AppInput::Browsing,
-            instruments: instruments::Instruments::new(),
             cable: 0,
             cable_at: 0,
-            app: None,
-            parked: [const { None }; NAMES.len()],
+            setup: 0,
+            setup_progress: 0,
             now: 0,
             shortcut: false,
             channel: 0,
@@ -486,9 +430,8 @@ impl Ui {
         }
     }
 
-    /// Host monotonic time. The app decides when visible content has changed.
+    /// Host monotonic time. Report changes to visible content.
     pub fn tick(&mut self, now: u32) -> bool {
-        let delta = now.wrapping_sub(self.now);
         self.now = now;
         let mut dirty = self
             .keys
@@ -501,20 +444,41 @@ impl Ui {
             self.cable = 0;
             dirty = true;
         }
-        if self.screen == Screen::Heard {
-            dirty |= now / 1000 != now.wrapping_sub(delta) / 1000;
-        }
-        if delta != 0 {
-            if let Some(app) = &mut self.app {
-                dirty |= app.event(Event::Elapsed(delta));
-            }
-            for app in self.parked.iter_mut().flatten() {
-                let old = app.alert();
-                app.event(Event::Elapsed(delta));
-                dirty |= old != app.alert();
-            }
-        }
         dirty
+    }
+
+    /// Show the first-start welcome. The radio keeps receiving behind it.
+    pub fn show_setup(&mut self) {
+        self.screen = Screen::Setup;
+        self.setup = 0;
+    }
+
+    /// The owner pressed M on the welcome screen: the host wipes now.
+    pub fn setup_requested(&self) -> bool {
+        self.screen == Screen::Setup && self.setup == 1
+    }
+
+    /// Progress 0–100 while wiping, or `None` when the setup stopped.
+    pub fn setup_status(&mut self, progress: Option<u8>) {
+        match progress {
+            Some(p) => {
+                self.setup = 2;
+                self.setup_progress = p;
+            }
+            None => self.setup = 3,
+        }
+    }
+
+    fn open_apps(&mut self) {
+        self.screen = Screen::Apps;
+        self.app_input = AppInput::Browsing;
+        self.app_index = 0;
+    }
+
+    /// An installed app may request the prompt. Only local M grants access.
+    pub fn review_import(&mut self) {
+        self.cable = 0;
+        self.screen = Screen::Cable;
     }
 
     pub fn cable_open(&self) -> bool {
@@ -529,13 +493,6 @@ impl Ui {
         } else {
             1
         };
-    }
-
-    pub fn alert(&self) -> Option<&'static [u8]> {
-        self.app
-            .iter()
-            .chain(self.parked.iter().flatten())
-            .find_map(|app| app.alert())
     }
 
     /// Record the active memory at home. The catalog is immutable for this boot.
@@ -606,6 +563,8 @@ impl Ui {
         self.press_catalog(key, controls, channels)
     }
 
+    // Keep the large key dispatcher out of the Cortex-M0+ main loop.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn press_catalog(
         &mut self,
         key: Key,
@@ -619,13 +578,24 @@ impl Ui {
             && self.entry.len == 0
             && matches!(key, Key::Scan | Key::LowerSide)
         {
-            return self.side_action(key == Key::Scan, controls.step_10hz);
+            return self.side_action(key == Key::Scan);
         }
         let key = if key == Key::LowerSide {
             Key::Function
         } else {
             key
         };
+        if self.screen == Screen::Setup {
+            match key {
+                Key::Menu if self.setup == 0 => self.setup = 1,
+                // Later: ask again at the next start. Never during the wipe.
+                Key::Exit | Key::Function if self.setup != 1 && self.setup != 2 => {
+                    self.screen = Screen::Radio;
+                }
+                _ => {}
+            }
+            return None;
+        }
         if self.screen == Screen::Cable {
             match key {
                 Key::Exit | Key::Function => {
@@ -642,10 +612,6 @@ impl Ui {
                 }
                 _ => {}
             }
-            return None;
-        }
-        if self.screen == Screen::Instrument {
-            self.instrument_key(key);
             return None;
         }
         if self.screen == Screen::Power {
@@ -666,15 +632,9 @@ impl Ui {
         if self.screen == Screen::Install {
             return self.install_key(key);
         }
-        if self.screen == Screen::Fm {
-            return self.fm_key(key);
-        }
         if self.key_settings() {
             self.key_preferences(key);
             return None;
-        }
-        if matches!(self.screen, Screen::Spectrum | Screen::Heard) {
-            return self.tool_key(key);
         }
         if self.scan.option.is_some() {
             self.option_key(key, channels);
@@ -682,34 +642,6 @@ impl Ui {
         }
         if matches!(self.screen, Screen::Scan | Screen::Scanning | Screen::Range) {
             return self.scan_key(key, controls.step_10hz, channels);
-        }
-        if let Some(app) = &mut self.app {
-            match key {
-                Key::Exit | Key::Function => {
-                    if key == Key::Function {
-                        self.parked[app_slot(self.app_index)] = self.app.take();
-                    } else {
-                        self.app = None;
-                    }
-                    self.screen = if key == Key::Exit {
-                        Screen::Apps
-                    } else {
-                        Screen::Radio
-                    };
-                }
-                Key::Ptt | Key::Scan => {}
-                _ => {
-                    app.event(match key {
-                        Key::Up => Event::Up,
-                        Key::Down => Event::Down,
-                        Key::Star => Event::Star,
-                        Key::Digit(n) => Event::Digit(n),
-                        Key::Menu => Event::Select,
-                        _ => unreachable!(),
-                    });
-                }
-            }
-            return None;
         }
         if let Some(draft) = self.draft.as_mut() {
             match key {
@@ -741,15 +673,6 @@ impl Ui {
             return None;
         }
         match (self.screen, key) {
-            (Screen::Radio, Key::Exit) if self.entry.len == 0 => {
-                if let Some(slot) = self
-                    .parked
-                    .iter_mut()
-                    .find(|item| item.as_ref().is_some_and(|a| a.alert().is_some()))
-                {
-                    *slot = None;
-                }
-            }
             (Screen::Radio, Key::Up | Key::Down) if self.entry.len == 0 => {
                 return Some(RadioRequest::Step { up: key == Key::Up });
             }
@@ -762,7 +685,7 @@ impl Ui {
             (Screen::Radio, Key::Exit | Key::Function) if self.entry.len > 0 => self.entry.len = 0,
             (Screen::Launcher, Key::Scan) => {
                 self.shortcut = true;
-                self.open_tool(2, controls.step_10hz);
+                self.open_apps();
             }
             (Screen::Launcher, Key::Star) => self.lock(),
             (Screen::Settings, Key::Star) => {
@@ -845,38 +768,40 @@ impl Ui {
             }
             (Screen::Apps, Key::Star | Key::Scan | Key::Up | Key::Down) => {
                 let input = core::mem::take(&mut self.app_input);
-                let pos = app_position(self.app_index);
+                let pos = self.app_index;
                 if let AppInput::First(first) = input
                     && matches!(key, Key::Up | Key::Down)
                 {
                     // Switch back to browsing at the first visible match.
-                    let matches = matching_apps(first, self.app_total());
+                    let matches = matching_apps(first, self.installed.len);
                     if !matches.is_empty() {
-                        self.app_index = app_id(pos.clamp(
+                        self.app_index = pos.clamp(
                             matches.start,
                             matches.end.saturating_sub(3).max(matches.start),
-                        ));
+                        );
                     }
                     return None;
                 }
-                let groups = self.app_groups();
+                let total = self.installed.len;
+                if total == 0 { return None; }
                 let next = match key {
-                    Key::Star => GROUP_START[(app_group(pos) + 1) % groups],
-                    Key::Scan => GROUP_START[(app_group(pos) + groups - 1) % groups],
-                    _ => move_selection(pos, self.app_total(), key),
+                    Key::Star => if pos + 3 < total { pos + 3 } else { 0 },
+                    Key::Scan => if pos == 0 { total - 1 } else { pos.saturating_sub(3) },
+                    _ => move_selection(pos, self.installed.len, key),
                 };
-                self.app_index = app_id(next);
+                self.app_index = next;
             }
             (Screen::Apps, Key::Menu | Key::Digit(0..=9)) => {
                 let input = core::mem::take(&mut self.app_input);
+                if self.installed.len == 0 { return None; }
                 let index = match (input, key) {
                     (AppInput::First(first), Key::Digit(last)) => {
                         let code = usize::from(first * 10 + last);
-                        if !(1..=self.app_total()).contains(&code) {
+                        if !(1..=self.installed.len).contains(&code) {
                             self.app_input = AppInput::Invalid;
                             return None;
                         }
-                        app_id(code - 1)
+                        code - 1
                     }
                     (_, Key::Digit(first)) => {
                         self.app_input = AppInput::First(first);
@@ -886,36 +811,7 @@ impl Ui {
                     _ => return None,
                 };
                 self.app_index = index;
-                if let Some(app) = index.checked_sub(APP_COUNT).and_then(|i| self.installed().get(i)) {
-                    return Some(RadioRequest::LaunchApp(*app));
-                }
-                if index == 10 {
-                    self.cable = 0;
-                    self.screen = Screen::Cable;
-                    return None;
-                }
-                if (6..=9).contains(&index) {
-                    self.instruments.reset();
-                    self.screen = Screen::Instrument;
-                    return None;
-                }
-                if index == 5 {
-                    self.app_index = index;
-                    self.fm.entry = 0;
-                    self.screen = Screen::Fm;
-                    return Some(RadioRequest::FmRadio(Some(self.fm.station)));
-                } else if is_tool(index) {
-                    self.open_tool(index, controls.step_10hz);
-                } else if let Some(app) = self
-                    .parked
-                    .get_mut(app_slot(index))
-                    .and_then(Option::take)
-                    .or_else(|| Running::launch(app_slot(index)))
-                {
-                    self.app_index = index;
-                    self.app = Some(app);
-                    self.screen = Screen::App;
-                }
+                return self.installed().get(index).copied().map(RadioRequest::LaunchApp);
             }
             (Screen::Channels, Key::Digit(n)) if self.entry.len < 4 => self.entry.push(n),
             (Screen::Channels, Key::Scan) if self.entry.len == 0 && channels.count() > 0 => {
@@ -1073,26 +969,6 @@ impl Ui {
         self.transmit_build = transmit;
     }
 
-    /// Built-in apps plus installed ones; installed apps follow, numbered from 13.
-    pub(crate) fn app_total(&self) -> usize {
-        APP_COUNT + self.installed.len
-    }
-
-    /// Radio, Decode and Tools, plus Installed when any app is installed.
-    pub(crate) fn app_groups(&self) -> usize {
-        if self.installed.len > 0 { 4 } else { 3 }
-    }
-
-    /// A built-in app's name, or an installed app's.
-    pub(crate) fn app_label(&self, id: usize) -> &[u8] {
-        match id.checked_sub(APP_COUNT) {
-            Some(_) => id.checked_sub(self.installed.first)
-                .and_then(|row| self.installed.labels.get(row))
-                .map_or(b"" as &[u8], |name| installed::trimmed(name)),
-            None => app_name(id),
-        }
-    }
-
     /// Backlight brightness, 1 (dimmest) to 10 (full).
     pub fn brightness(&self) -> u8 {
         self.brightness
@@ -1162,7 +1038,6 @@ impl Ui {
             self.full_watch = false;
             self.receiving_extra = None;
             self.discovery.count = 0;
-            self.discovery.selected = 0;
             self.scan.fav_len = 0;
             self.scan.list = 25;
             self.scan.priority = 0;
@@ -1192,10 +1067,7 @@ impl Ui {
                 self.scan.error = false;
                 self.scan.row = 0;
             }
-            Screen::Apps => {
-                self.app_input = AppInput::Browsing;
-                self.app_index = app_id(0);
-            }
+            Screen::Apps => self.open_apps(),
             _ => {}
         }
     }

@@ -565,3 +565,224 @@ fn chirp_stream_skips_unchanged_data_and_denies_non_channel_changes() {
     block[12] &= !0x40;
     assert!(!s.import_block(0, &block));
 }
+
+/// Stock 7.x storage, shaped like the reconstructed factory flash: stock audio
+/// where Fusion keeps its state, the stock logo magic, Fusion's version byte
+/// never written. Channel 0 is 145.525 FM in lists 1 and 2 (band 2), channel 1
+/// 433.920 narrow in list 2 at Mid power with busy lock, channel 2 empty (0x0F).
+fn stock_image() -> Image {
+    let mut image = Image::new();
+    image.put(0x10_0000, &[0, 0, 0, 0, 0x5d, 0x0e, 0, 0]); // audio table
+    image.put(0x10_1000, &[0x12; 32]);
+    image.put(stock::LOGO, &[0x5A, 0x5A, 0xBC, 0x9A, 0x00, 0x04]);
+    let mut r = [0u8; 16];
+    r[..4].copy_from_slice(&14_552_500u32.to_le_bytes());
+    r[14] = 4; // 12.5 kHz
+    image.put(0, &r);
+    r[..4].copy_from_slice(&43_392_000u32.to_le_bytes());
+    r[12] = 0b1_01_1_0; // busy lock, Mid, narrow
+    image.put(16, &r);
+    image.put(stock::ATTRIBUTES, &[0xC2, 0x45, 0x0F]);
+    image.put(stock::NAMES, b"RIDGE\0\0\0\0\0\0\0\0\0\0\0");
+    image.put(stock::NAMES + 16, b"LOOKOUT\0\0\0\0\0\0\0\0\0");
+    // VFO A on channel 0, VFO B on frequency channel 205 (400–470 MHz).
+    image.put(stock::SCREEN, &[0, 0, 205, 205, 0, 205]);
+    let mut vfo = [0u8; 16];
+    vfo[..4].copy_from_slice(&43_350_000u32.to_le_bytes());
+    image.put(stock::VFO_RECORDS + 5 * 32 + 16, &vfo);
+    // Squelch 4, dual watch A, backlight 5 (2 min).
+    image.put(
+        stock::GENERAL,
+        &[0, 4, 2, 1, 0, 0, 5, 2, 0xFF, 0, 0, 4, 1, 5, 1, 1],
+    );
+    // Scan resume CO, keypad lock on, TX on B, battery type 1.
+    let mut options = [0xFFu8; 0x1D];
+    options[5] = 1;
+    options[6] = 1;
+    options[0x1B] = 1;
+    options[0x1C] = 1;
+    image.put(stock::OPTIONS, &options);
+    image
+}
+
+#[test]
+fn stock_storage_is_recognised_and_read_in_its_own_map() {
+    let mut image = stock_image();
+    let s = Storage::open(&mut image).unwrap();
+    assert_eq!(s.layout(), Layout::Stock);
+    assert_eq!(s.bank(), (0, BankSource::None));
+    assert_eq!(s.count(), 2);
+    assert_eq!(s.by_id(0).unwrap().frequency_10hz, 14_552_500);
+    assert_eq!(s.name(0)[..5], *b"RIDGE");
+    assert_eq!(s.name(1)[..7], *b"LOOKOUT");
+    assert!(!s.is_channel(2), "0x0F is band 7: empty");
+    assert!(!s.is_channel(200), "stock has 200 channels");
+    let one = s.channel(1).unwrap();
+    assert!(one.narrow);
+    assert_eq!(one.tx.power, Some(clearwave_ui::txpower::Level::Mid));
+    assert!(one.tx.busy_lock && one.tx.tx_lock);
+    assert_eq!(s.channel(0).unwrap().step_10hz, 1250);
+    assert_eq!((s.scan_list(0), s.scan_list(1)), (25, 2));
+    assert_eq!((s.list_count(1), s.list_count(2)), (1, 2));
+    let settings = s.settings();
+    assert_eq!(settings.squelch, 4);
+    assert_eq!(settings.dual_watch, 1);
+    assert_eq!(settings.backlight, 24);
+    assert_eq!(settings.scan_resume, 4);
+    assert_eq!(settings.auto_lock, 2);
+    assert_eq!(settings.active_vfo, 1);
+    assert_eq!(settings.battery_type, 1);
+    assert_eq!(settings.screen, [0, FREQ_CHANNEL_FIRST + 5]);
+    assert_eq!(s.vfo(0, &settings).unwrap().channel, Some(0));
+    assert_eq!(
+        s.vfo(1, &settings).unwrap().record.frequency_10hz,
+        43_350_000
+    );
+    // One bank only.
+    assert!(s.preview_bank(1).is_none());
+    // Serial reads follow stock's logical map: calibration at 0x1E00, logo at 0x3000.
+    let mut cal = [0u8; 4];
+    assert!(s.read_logical(0x1E00, &mut cal));
+    let mut logo = [0u8; 4];
+    assert!(s.read_logical(0x3000, &mut logo) && logo == stock::LOGO_MAGIC);
+    let mut name = [0u8; 5];
+    assert!(s.read_logical(0x0F50, &mut name) && &name == b"RIDGE");
+    let mut beyond = [0u8; 2];
+    assert!(s.read_logical(0x4000, &mut beyond) && beyond == [0xFF; 2]);
+}
+
+#[test]
+fn only_untouched_stock_storage_counts_as_stock() {
+    // Fusion has run once: its version string is written.
+    let mut fusion = stock_image();
+    fusion.put(SETTINGS + 0x160, b"v7.0.0");
+    assert_eq!(Storage::open(&mut fusion).err(), Some(Problem::Corrupt));
+    // No stock logo: an unknown layout stays an error.
+    let mut unknown = stock_image();
+    unknown.put(stock::LOGO, &[0; 4]);
+    assert_eq!(Storage::open(&mut unknown).err(), Some(Problem::Corrupt));
+    // A valid Fusion marker wins over everything else.
+    let mut marked = stock_image();
+    marked.0[0x10_0000..0x10_2000].fill(0xFF);
+    marked.state(STATE_A, 0x3350_4D46, 1, 0, 0);
+    assert_eq!(Storage::open(&mut marked).unwrap().layout(), Layout::Fusion);
+    // An empty radio is Fusion bank 0, as before.
+    let mut empty = Image::new();
+    assert_eq!(Storage::open(&mut empty).unwrap().layout(), Layout::Fusion);
+}
+
+fn stock_writable() -> Writable {
+    Writable {
+        image: stock_image(),
+        budget: None,
+        ops: 0,
+    }
+}
+
+#[test]
+fn stock_storage_is_read_only_until_setup() {
+    let mut f = stock_writable();
+    let mut s = Storage::open(&mut f).unwrap();
+    assert_eq!(s.layout(), Layout::Stock);
+    let save = ChannelEdit::Save {
+        record: new_record(),
+        name: b"NEW",
+        list: 25,
+    };
+    assert!(!s.edit(2, save));
+    assert!(!s.edit(0, ChannelEdit::Rename(b"HILL")));
+    assert!(!s.edit(0, ChannelEdit::Delete));
+    assert!(!s.import_block(0, &[0xFF; 128]));
+    drop(s);
+    assert_eq!(f.ops, 0, "wrote to stock storage");
+    assert!(!Layout::Stock.editable(0, 0) && !Layout::Stock.editable(0, stock::NAMES));
+}
+
+/// A Fusion radio with apps, logs, other banks and stored firmware, set up.
+fn setup_image() -> Writable {
+    let mut w = writable();
+    let cal: Vec<u8> = (0..512).map(|i| (i * 37 + 11) as u8).collect();
+    w.image.put(0x1_0000, &cal);
+    w.image.put(0x1_1000, b"F4HWNLGO");
+    w.image.put(0x1_8000, &[0x42; 64]); // RF log
+    w.image.put(0xC_0000, &[0x12; 16]); // bank 1
+    w.image.put(0x10_2000, b"FAP1"); // a Fusion app
+    w.image.put(0x2_0000, b"stored firmware!");
+    w.image.put(0x1C_A000, b"firmware assets!");
+    w
+}
+
+#[test]
+fn setup_wipes_old_data_keeps_calibration_and_starts_on_pmr446() {
+    let mut f = setup_image();
+    let before = f.image.0.clone();
+    assert_eq!(setup::is_set_up(&mut f), Some(false));
+    let mut seen = Vec::new();
+    assert!(setup::set_up(&mut f, &mut |p| seen.push(p)));
+    assert_eq!(seen.last(), Some(&100));
+    assert_eq!(setup::is_set_up(&mut f), Some(true));
+    let after = &f.image.0;
+    for (start, end) in [
+        (0x1_0000, 0x1_1000),
+        (0x2_0000, 0xC_0000),
+        (0x1C_A000, 0x20_0000),
+    ] {
+        assert_eq!(after[start..end], before[start..end], "{start:#x} changed");
+    }
+    for &(start, end) in &setup::WIPE {
+        for sector in (start..end).step_by(0x1000) {
+            if ![0x0, 0x4000, 0x8000, 0xA000].contains(&sector) {
+                let s = sector as usize;
+                assert!(
+                    after[s..s + 0x1000].iter().all(|&b| b == 0xFF),
+                    "{sector:#x}"
+                );
+            }
+        }
+    }
+    let s = Storage::open(&mut f).unwrap();
+    assert_eq!((s.layout(), s.count()), (Layout::Fusion, 16));
+    assert_eq!(s.name(15)[..6], *b"PMR 16");
+    assert_eq!(s.channel(0).unwrap().frequency_10hz, 44_600_625);
+    assert!(s.channel(0).unwrap().narrow);
+    assert_eq!((s.list_count(1), s.list_label(1)), (16, *b"PMR"));
+    let settings = s.settings();
+    assert_eq!((settings.screen[0], settings.dual_watch), (0, 0));
+}
+
+#[test]
+fn a_power_cut_anywhere_in_setup_leaves_it_unfinished_and_it_can_rerun() {
+    let mut probe = setup_image();
+    assert!(setup::set_up(&mut probe, &mut |_| {}));
+    for cut in (0..probe.ops).step_by(7).chain([probe.ops - 1]) {
+        let mut f = setup_image();
+        f.budget = Some(cut);
+        assert!(!setup::set_up(&mut f, &mut |_| {}), "cut {cut}");
+        assert_eq!(setup::is_set_up(&mut f), Some(false), "cut {cut}");
+        assert_eq!(
+            f.image.0[0x1_0000..0x1_0200],
+            probe.image.0[0x1_0000..0x1_0200]
+        );
+        f.budget = None;
+        assert!(setup::set_up(&mut f, &mut |_| {}), "rerun after cut {cut}");
+        assert_eq!(f.image.0, probe.image.0, "rerun after cut {cut} differs");
+    }
+}
+
+#[test]
+fn squelch_thresholds_follow_fusion_from_calibration() {
+    // Fusion's documented example values: VHF and UHF calibration for level 1.
+    assert_eq!(squelch_thresholds([50, 40, 65, 70, 90, 100]), [25, 40, 127, 70, 90, 200]);
+    assert_eq!(squelch_thresholds([10, 5, 90, 100, 90, 100]), [5, 3, 127, 100, 90, 200]);
+    assert_eq!(squelch_thresholds([5, 2, 60, 120, 252, 126]), [2, 0, 120, 122, 254, 252]);
+    assert_eq!(squelch_thresholds([255; 6]), [127, 255, 127, 127, 255, 255]);
+    let mut image = Image::new();
+    for (i, b) in [50u8, 40, 65, 70, 90, 100].iter().enumerate() {
+        image.put(0x1_0060 + 3 + i as u32 * 0x10, &[*b]); // VHF, level 3
+        image.put(0x1_0000 + 3 + i as u32 * 0x10, &[b / 2]); // UHF, level 3
+    }
+    let s = Storage::open(&mut image).unwrap();
+    assert_eq!(s.squelch(3).at(17_399_999), [25, 40, 127, 70, 90, 200]);
+    assert_eq!(s.squelch(3).at(17_400_000), [12, 20, 64, 35, 45, 100]);
+    assert_eq!(s.squelch(0).at(44_600_625), SQUELCH_OPEN);
+}

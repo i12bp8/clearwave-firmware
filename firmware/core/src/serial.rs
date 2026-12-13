@@ -222,9 +222,17 @@ pub fn encode(opcode: u16, data: &[u8], out: &mut [u8; MAX_READ + 16]) -> usize 
 }
 
 /// The identity reply body: version, no custom key, not locked, no challenge.
-pub fn identity() -> [u8; 36] {
+/// On stock storage the name ends `s1`: logical reads then follow stock's own
+/// map, and a backup tool must read with it.
+pub fn identity(stock: bool) -> [u8; 36] {
     let mut data = [0u8; 36];
     data[..IDENTITY.len()].copy_from_slice(IDENTITY);
+    // Capability marker after the version's NUL, inside its 16-byte field.
+    // B01 promises the cable interlock, speed negotiation and 128-byte reads.
+    data[13..16].copy_from_slice(b"B01");
+    if stock {
+        data[10] = b's';
+    }
     data
 }
 
@@ -323,7 +331,7 @@ mod tests {
     #[test]
     fn replies_round_trip_through_the_client_parser() {
         let mut out = [0u8; MAX_READ + 16];
-        let n = encode(0x0515, &identity(), &mut out);
+        let n = encode(0x0515, &identity(false), &mut out);
         assert_eq!(n, 36 + 12);
         assert_eq!(&out[..2], &[0xAB, 0xCD]);
         assert_eq!(&out[n - 2..n], &[0xDC, 0xBA]);
@@ -335,6 +343,17 @@ mod tests {
         assert_eq!(&plain[..4], &[0x15, 0x05, 36, 0]);
         assert_eq!(&plain[4..16], IDENTITY);
         assert_eq!(&plain[40..42], &[0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn stock_storage_names_its_map() {
+        assert_eq!(&identity(true)[..12], b"ClearWave s1");
+        assert_eq!(&identity(false)[..12], IDENTITY);
+        for stock in [false, true] {
+            let reply = identity(stock);
+            assert_eq!(&reply[12..16], b"\0B01");
+            assert_eq!(&reply[16..], &[0; 20]);
+        }
     }
 
     #[test]

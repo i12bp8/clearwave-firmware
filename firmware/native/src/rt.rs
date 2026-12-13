@@ -6,6 +6,9 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 
 use crate::regs::SCB_VTOR;
 
+// Share compact EABI routines across aligned and unaligned compiler calls.
+core::arch::global_asm!(include_str!("memory.s"), options(raw));
+
 unsafe extern "C" {
     static mut _sdata: u32;
     static mut _edata: u32;

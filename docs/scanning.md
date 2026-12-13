@@ -23,11 +23,11 @@ When you hear something, press **M** to stay there. Press **✱** to skip it for
 
 If the last save captured an active scan, startup asks **Resume scan?** Press **M** to continue from the saved channel or frequency in the saved direction. **EXIT** dismisses the prompt and keeps the normal startup station. Temporary skips reset.
 
-Allow at least two quiet seconds after starting or stopping a scan for the radio to save. A power cut before the save can leave the previous choice in place. In the simulator, click **Save settings** during a scan and reload the page to try this.
+Allow two quiet seconds after starting or stopping a scan for the radio to save. A scan holding on a signal waits to save until it resumes or you stop it. After stopping on a busy channel, allow ten seconds without input. A power cut before the save can leave the previous choice in place. In the simulator, click **Save settings** during a scan and reload the page to try this.
 
 ## If scanning stops on noise
 
-Press **EXIT**, then **F** to open Tune. Squelch sets how strong a signal must be before the speaker opens. Zero keeps audio open for monitoring. While scanning, ClearWave temporarily uses level one if squelch is zero. Your original level returns when the scan ends. Press **3** to try a moderate level, then **EXIT**. Start scanning again.
+Press **EXIT**, then **F** to open Tune. Squelch uses the radio’s factory settings for signal strength, noise and short bursts of interference. You may see signal bars while the speaker stays muted. Zero keeps audio open for monitoring. While scanning, ClearWave temporarily uses level one if squelch is zero. Your original level returns when the scan ends. Press **3** to try a moderate level, then **EXIT**. Start scanning again.
 
 ## Use your own limits
 

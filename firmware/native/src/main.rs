@@ -38,7 +38,7 @@ fn main() {}
 
 #[cfg(target_os = "none")]
 mod app {
-    use clearwave_storage::{Problem, Record, Storage, battery_percent};
+    use clearwave_storage::{Problem, Record, Squelch, Storage, battery_percent};
     use clearwave_ui::{
         ChannelCatalog, DisplaySettings, Framebuffer, Key, Modulation, RadioControls, RadioRequest,
         RadioView, Screen, Ui, Vfo,
@@ -48,7 +48,6 @@ mod app {
     use crate::flash::{Journal, SpiFlash};
     use crate::keypad::{self, Button};
     use crate::lcd;
-    use crate::logo::LOGO;
     use crate::receive::{self, Receiver};
     use clearwave_ui::preferences::Save;
     use clearwave_ui::repeater::Repeater;
@@ -146,6 +145,7 @@ mod app {
         vfo: [VfoSide; 4],
         active: usize,
         squelch: u8,
+        thresholds: Squelch,
         battery: u8,
         voltage: u16,
         display: (u8, bool),
@@ -179,6 +179,7 @@ mod app {
                 ],
                 active: 0,
                 squelch: 3,
+                thresholds: Squelch::OPEN,
                 battery: 0,
                 voltage: 0,
                 display: (0, false),
@@ -257,8 +258,16 @@ mod app {
                 side.modulation,
                 side.narrow,
                 link.listen_code,
+                self.thresholds.at(link.listen_10hz),
                 now,
             )
+        }
+
+        fn load_squelch(&mut self, scanning: bool) {
+            if let Some(storage) = &self.storage {
+                // A scan started in monitor mode must still detect a carrier.
+                self.thresholds = storage.squelch(self.squelch.max(u8::from(scanning)));
+            }
         }
 
         fn view(&self, rx: Option<&Receiver>) -> RadioView<'_> {
@@ -284,6 +293,7 @@ mod app {
 
         /// Everything the transmitter needs, or the reason it may not key up.
         #[cfg(feature = "transmit")]
+        #[cfg_attr(target_os = "none", inline(never))]
         fn tx_grant(&self, ui: &Ui, busy: bool) -> Result<TxGrant, &'static [u8]> {
             use clearwave_ui::txpower::{Band, bias};
             let side = &self.vfo[self.active];
@@ -483,7 +493,6 @@ mod app {
                 | RadioRequest::RenameChannel { .. }
                 | RadioRequest::SetScanList(_)
                 | RadioRequest::DeleteChannel
-                | RadioRequest::FmRadio(_)
                 | RadioRequest::InstallApp(_)
                 | RadioRequest::LaunchApp(_) => {}
             }
@@ -509,11 +518,14 @@ mod app {
     pub fn run() -> ! {
         board::init();
         lcd::init();
-        lcd::blit(&LOGO);
+        let mut display = lcd::Display::logo();
         board::backlight(true);
         let boot_at = board::millis();
-        let mut display = lcd::Display::from_logo(&LOGO);
         let mut radio = Radio::load();
+        // First start after an install: a radio without ClearWave's setup
+        // record offers the clean setup and writes nothing until it is done.
+        let set_up = crate::flash::SpiFlash::open()
+            .is_none_or(|mut f| clearwave_storage::setup::is_set_up(&mut f) != Some(false));
 
         let mut ui = Ui::new(DisplaySettings {
             dual_watch_layout: radio.watch,
@@ -527,7 +539,7 @@ mod app {
         }
         // ClearWave's own saved settings override the Fusion bank's values.
         // Without readable storage there is nothing to restore or save to.
-        let mut journal = radio.storage.as_ref().map(|_| Journal::new());
+        let mut journal = radio.storage.as_ref().filter(|_| set_up).map(|_| Journal::new());
         if let Some(pages) = &journal
             && let Some(level) = ui.restore_preferences(pages, radio.catalog())
         {
@@ -555,7 +567,7 @@ mod app {
         // the owner approves it on the keypad.
         let mut capacity = 0;
         let mut install: Option<crate::installed::Install> = None;
-        if let Some(storage) = radio.storage.as_mut() {
+        if let Some(storage) = radio.storage.as_mut().filter(|_| set_up) {
             capacity = ui.refresh_installed(|apps| crate::installed::scan(storage, apps));
         }
         #[cfg(feature = "transmit")]
@@ -563,7 +575,7 @@ mod app {
         #[cfg(feature = "transmit")]
         let mut trigger = clearwave_ui::ptt::Trigger::new();
         #[cfg(feature = "transmit")]
-        let mut wake_ptt = false;
+        let mut tx_input = clearwave_ui::ptt::TxInput::default();
         #[cfg(feature = "transmit")]
         let thresholds = radio.storage.as_ref().and_then(|s| s.vox_thresholds());
         #[cfg(feature = "transmit")]
@@ -580,6 +592,7 @@ mod app {
         let mut wide = false;
         let mut poll_at = board::millis();
         let mut sound = ui.sound();
+        radio.load_squelch(false);
         let mut rx = radio.storage.as_ref().map(|_| {
             receive::init();
             receive::configure(sound);
@@ -599,6 +612,9 @@ mod app {
                 break;
             }
         }
+        if !set_up {
+            ui.show_setup();
+        }
         let mut keys = keypad::Keys::default();
         let mut scan_origin = None;
         let mut light_on = true;
@@ -606,9 +622,9 @@ mod app {
         let mut saver = clearwave_ui::saver::Saver::new();
         let mut rx_asleep = false;
         let mut swallow = skipped;
-        let mut fm_on = false;
         let mut brightness = 10;
         let mut last_input = board::millis();
+        let mut last_rx_light = last_input;
         let mut battery_at = board::millis();
         let mut last_tick = 0;
         let mut dirty = true;
@@ -622,13 +638,16 @@ mod app {
             let now = board::millis();
             if now != last_tick {
                 last_tick = now;
-                let previous_alert = ui.alert();
                 dirty |= ui.tick(now);
-                if previous_alert != ui.alert() && ui.alert().is_some() {
-                    last_input = now;
-                }
             }
-            if let (Some(port), Some(storage)) = (serial.as_mut(), radio.storage.as_mut()) {
+            // Check the DMA ring before parsing or replying. If keyed, skip
+            // serial work until the normal unkey path below has finished.
+            let pending = serial.as_ref().is_some_and(crate::uart::Uart::pending);
+            #[cfg(feature = "transmit")]
+            let mut cable_busy = tx_input.cable_busy(now, pending && rx.is_none());
+            if rx.is_some()
+                && let (Some(port), Some(storage)) = (serial.as_mut(), radio.storage.as_mut())
+            {
                 use clearwave_ui::serial::{MAX_READ, Request, encode, identity};
                 let mut out = [0u8; MAX_READ + 16];
                 let mut lab_request = None;
@@ -637,8 +656,16 @@ mod app {
                     port.set_baud(clearwave_ui::serial::LINK_BAUD[0]);
                     mirror.set_interval(clearwave_ui::serial::LINK_INTERVAL_MS[0]);
                 }
-                while let Some(byte) = port.byte() {
+                while pending && let Some(byte) = port.byte() {
+                    // Idle line noise cannot start a cable session. Protect
+                    // both frame prefixes immediately, even when fragmented.
+                    // Any byte extends an existing session. A decoded request
+                    // also covers a partial frame resumed after timeout.
                     let request = decoder.push(byte);
+                    #[cfg(feature = "transmit")]
+                    if cable_busy || matches!(byte, 0xAB | 0x55) || request.is_some() {
+                        cable_busy = tx_input.cable_busy(now, true);
+                    }
                     if request.is_some() {
                         link_seen = now;
                     }
@@ -699,7 +726,7 @@ mod app {
                             // checks the slot still holds that exact app, then
                             // erases it. Never retried.
                             use crate::installed::status;
-                            let reply = if !ui.lab_linked() || import_started || install.is_some() {
+                            let reply = if !ui.lab_linked() || import_started || install.is_some() || !set_up {
                                 status::REFUSED
                             } else if crate::installed::removable(storage, slot, &name).is_none() {
                                 status::NOT_FOUND
@@ -721,7 +748,7 @@ mod app {
                             // Lab user confirmed the count shown there.
                             use crate::installed::status;
                             let found = crate::installed::fusion_count(storage);
-                            let reply = if !ui.lab_linked() || import_started || install.is_some() {
+                            let reply = if !ui.lab_linked() || import_started || install.is_some() || !set_up {
                                 status::REFUSED
                             } else if found == 0 || found != count {
                                 status::NOT_FOUND
@@ -745,7 +772,7 @@ mod app {
                         Some(Request::AppBegin(raw)) => {
                             use crate::installed::{Install, status};
                             let mut approved = None;
-                            let reply = if !ui.lab_linked() || import_started || install.is_some() {
+                            let reply = if !ui.lab_linked() || import_started || install.is_some() || !set_up {
                                 status::REFUSED
                             } else {
                                 match Install::offer(raw) {
@@ -792,7 +819,7 @@ mod app {
                         Some(Request::AppFree { fusion, other }) => {
                             // Confirmed in Lab with the counts it showed.
                             use crate::installed::status;
-                            let reply = if !ui.lab_linked() || import_started || install.is_some() {
+                            let reply = if !ui.lab_linked() || import_started || install.is_some() || !set_up {
                                 status::REFUSED
                             } else if fusion == 0 && other == 0
                                 || crate::installed::slot_counts(storage) != (fusion, other)
@@ -869,7 +896,7 @@ mod app {
                             session: s,
                             size,
                             data,
-                        }) if ui.cable_open() && uploading && session == Some(s) => {
+                        }) if ui.cable_open() && uploading && session == Some(s) && set_up => {
                             let ok = offset == next_block
                                 && storage.import_block(offset, &data[..usize::from(size)]);
                             let done = ok && offset + u16::from(size) == 0xa178;
@@ -895,7 +922,8 @@ mod app {
                             }
                             next_block = 0;
                             session = Some(s);
-                            let n = encode(0x0515, &identity(), &mut out);
+                            let stock = storage.layout() == clearwave_storage::Layout::Stock;
+                            let n = encode(0x0515, &identity(stock), &mut out);
                             port.send(&out[..n]);
                         }
                         Some(Request::Read {
@@ -934,7 +962,7 @@ mod app {
             } else {
                 mirror.stop();
             }
-            if let Some(port) = serial.as_mut() {
+            if rx.is_some() && let Some(port) = serial.as_mut() {
                 let mut buf = [0; 43];
                 let flags = u8::from(saver.screen_off())
                     | (u8::from(rx.as_ref().is_some_and(|r| r.open && !rx_asleep)) << 2);
@@ -954,15 +982,13 @@ mod app {
             {
                 use clearwave_ui::ptt::Mode;
                 use clearwave_ui::ptt::State;
-                let physical = keypad::ptt_pressed();
-                // A wake press stays consumed until the physical pin is released.
-                wake_ptt = physical && (wake_ptt || saver.screen_off());
-                let physical = physical && !wake_ptt;
+                let down = keypad::ptt_pressed();
+                let physical = tx_input.physical(now, down, cable_busy || saver.screen_off());
                 let before = ptt.state();
                 let was = matches!(before, State::Active(_));
                 let busy = rx.as_ref().is_some_and(|r| r.open);
-                let cancel =
-                    button == Some(Button::Exit) && (was || armed) && ui.ptt_mode() != Mode::Hold;
+                let cancel = cable_busy
+                    || (button == Some(Button::Exit) && (was || armed) && ui.ptt_mode() != Mode::Hold);
                 if ui.ptt_mode() == Mode::Voice {
                     if cancel
                         || ui.locked()
@@ -994,7 +1020,7 @@ mod app {
                 let held = trigger.drive(now, ui.ptt_mode(), physical || voice, cancel, before);
                 // Busy lock looks at the signal heard before keying up.
                 // Do not read flash calibration in the idle loop.
-                let grant = if !held && !was {
+                let grant = if cable_busy || (!held && !was) {
                     Err(b"" as &[u8])
                 } else if import_started {
                     Err(b"Restart after import" as &[u8])
@@ -1023,12 +1049,17 @@ mod app {
                         poll_at = now;
                     }
                 }
-                let view = (held || is || (physical && !matches!(state, State::Idle))).then_some(
+                let view = if down && tx_input.release_required() && ui.screen() == Screen::Radio {
+                    let why: &[u8] = if cable_busy { b"Serial link active" } else { b"Release PTT first" };
+                    Some((radio.vfo[radio.active].frequency_10hz, b"" as &[u8], why))
+                } else {
+                    (held || is || (physical && !matches!(state, State::Idle))).then_some(
                     match grant {
                         Ok(g) => (g.frequency_10hz, g.power, b"" as &[u8]),
                         Err(why) => (radio.vfo[radio.active].frequency_10hz, b"" as &[u8], why),
                     },
-                );
+                    )
+                };
                 // Lower side key with PTT: the 1750 Hz repeater tone burst.
                 let want_tone = is && button == Some(Button::Side2);
                 let dtmf = if is {
@@ -1068,16 +1099,21 @@ mod app {
                     last_input = now;
                 }
             }
-            if button.is_some()
-                || (ui.light_on_receive()
-                    && (radio.squelch > 0 || ui.scanning())
-                    && rx.as_ref().is_some_and(|r| r.open))
-            {
+            if button.is_some() {
                 last_input = now;
+            }
+            // Receive activity can extend the backlight, never the save timer.
+            if ui.light_on_receive()
+                && (radio.squelch > 0 || ui.scanning())
+                && rx.as_ref().is_some_and(|r| r.open)
+            {
+                last_rx_light = now;
             }
             let timeout = ui.backlight_ms();
             let lit = !saver.screen_off()
-                && (timeout == u32::MAX || now.wrapping_sub(last_input) < timeout);
+                && (timeout == u32::MAX
+                    || now.wrapping_sub(last_input) < timeout
+                    || now.wrapping_sub(last_rx_light) < timeout);
             if lit != light_on || (lit && ui.brightness() != brightness) {
                 brightness = ui.brightness();
                 board::set_brightness(if lit { brightness } else { 0 });
@@ -1147,10 +1183,7 @@ mod app {
             }
             if let Some(key) = press.and_then(to_key).or(remote) {
                 save_due = true;
-                ui.set_center(radio.vfo[radio.active].frequency_10hz);
-                let was_instrument = ui.screen() == Screen::Instrument;
-                let was_scope = ui.screen() == Screen::Spectrum;
-                let old_probe = ui.spectrum_probe();
+
                 let watch = ui.display_settings().dual_watch_layout;
                 let ranks = ui.watch_ranks();
                 let was_scanning = ui.scanning();
@@ -1203,7 +1236,7 @@ mod app {
                     board::clear(crate::regs::GPIOA, 1 << 8);
                     let frame = unsafe { &mut *core::ptr::addr_of_mut!(CW_FRAME) };
                     let frequency = radio.vfo[radio.active].frequency_10hz;
-                    if !crate::installed::launch(storage, slot, frame, &mut display, frequency) {
+                    if !crate::installed::launch(storage, slot, frame, &mut display, frequency, &mut ui) {
                         ui.render_message(frame, b"App", b"Damaged");
                         display.present(frame.pages());
                         board::delay_ms(1200);
@@ -1214,39 +1247,8 @@ mod app {
                     poll_at = board::millis();
                     last_input = board::millis();
                 }
-                if let Some(RadioRequest::FmRadio(fm)) = request {
-                    match fm {
-                        Some(tenths) if fm_on => {
-                            board::clear(crate::regs::GPIOA, 1 << 8);
-                            crate::bk1080::tune(tenths);
-                            if !ui.fm_seeking() {
-                                board::set(crate::regs::GPIOA, 1 << 8);
-                            }
-                        }
-                        Some(tenths) => {
-                            // One receiver at a time: the BK4829 sleeps while FM plays.
-                            receive::sleep();
-                            rx_asleep = true;
-                            crate::bk1080::on(tenths);
-                            board::set(crate::regs::GPIOA, 1 << 8); // speaker amplifier
-                            fm_on = true;
-                        }
-                        None if fm_on => {
-                            // Mute the amplifier before powering FM down: no pop.
-                            board::clear(crate::regs::GPIOA, 1 << 8);
-                            crate::bk1080::off();
-                            fm_on = false;
-                            rx_asleep = false;
-                            if rx.is_some() {
-                                rx = Some(radio.tune(radio.active, now));
-                                poll_at = now;
-                            }
-                        }
-                        None => {}
-                    }
-                }
                 if let Some(ok) = request.and_then(|r| {
-                    if import_started
+                    if (import_started || !set_up)
                         && matches!(
                             r,
                             RadioRequest::SaveChannel { .. }
@@ -1292,9 +1294,18 @@ mod app {
                 if let Some(request) = request {
                     radio.apply(request, scan_origin);
                 }
-                if matches!(request, Some(RadioRequest::SetSquelch { .. })) {
-                    // Apply monitor immediately, even just after a receiver poll.
+                if matches!(request, Some(RadioRequest::SetSquelch { .. }))
+                    || (radio.squelch == 0 && was_scanning != ui.scanning())
+                {
+                    radio.load_squelch(ui.scanning());
+                    // Apply monitor immediately, even just after a receiver poll,
+                    // and give the chip the new level's thresholds without a retune.
                     poll_at = now.wrapping_sub(50);
+                    if let Some(r) = rx.as_mut() {
+                        let side = &radio.vfo[r.side];
+                        let listen = side.repeater.link(side.frequency_10hz).listen_10hz;
+                        r.set_squelch(radio.thresholds.at(listen));
+                    }
                 }
                 // Step size affects the next key press. Squelch is read by poll().
                 // Neither needs a PLL restart or an interruption in audio.
@@ -1311,26 +1322,7 @@ mod app {
                     )
                 );
                 if rx.is_some()
-                    && old_probe != ui.spectrum_probe()
-                    && ui.screen() == Screen::Spectrum
-                {
-                    let c = radio.controls();
-                    if let Some(freq) = ui.spectrum_probe() {
-                        rx = Some(Receiver::tune(
-                            radio.active,
-                            freq,
-                            c.modulation,
-                            c.narrow,
-                            Default::default(),
-                            now,
-                        ));
-                        poll_at = now;
-                    }
-                } else if rx.is_some()
-                    && ((was_scope && ui.screen() != Screen::Spectrum)
-                        || was_instrument
-                            != (ui.screen() == Screen::Instrument)
-                        || restore
+                    && (restore
                         || retune
                         || ranks != new_ranks
                         || watch != ui.display_settings().dual_watch_layout)
@@ -1340,24 +1332,14 @@ mod app {
                 }
                 dirty = true;
             }
-            if fm_on && ui.fm_probe().is_some() {
-                if let Some(tenths) = ui.fm_sample(crate::bk1080::locked()) {
-                    crate::bk1080::tune(tenths);
-                }
-                if !ui.fm_seeking() {
-                    board::set(crate::regs::GPIOA, 1 << 8);
-                }
-                dirty = true;
-            }
             // Fast scan: probe each new position after 3 ms and move straight
             // on when it is quiet. Likely signals get the normal check below.
             let mut probed_quiet = rx_asleep;
             if !rx_asleep
                 && ui.scan_probe_due()
-                && ui.screen() != Screen::Spectrum
                 && let Some(receiver) = &mut rx
                 && now.wrapping_sub(poll_at) >= 3
-                && !receiver.likely_signal(radio.squelch.max(1))
+                && !receiver.likely_signal()
             {
                 probed_quiet = true;
                 if let Some(next) = ui.scan_skip_quiet(radio.catalog()) {
@@ -1375,65 +1357,45 @@ mod app {
                 && now.wrapping_sub(poll_at) >= 50
             {
                 poll_at = now;
-                if ui.screen() == Screen::Spectrum {
-                    if ui.spectrum_probe().is_some() {
-                        ui.spectrum_sample(receiver.spectrum_level());
-                        if let Some(freq) = ui.spectrum_probe() {
-                            let c = radio.controls();
-                            *receiver = Receiver::tune(
-                                radio.active,
-                                freq,
-                                c.modulation,
-                                c.narrow,
-                                Default::default(),
-                                now,
-                            );
-                        }
-                        dirty = true;
-                    }
+                // Monitor opens audio continuously. Scan needs an actual threshold.
+                let level = if ui.scanning() {
+                    radio.squelch.max(1)
                 } else {
-                    // Monitor opens audio continuously. Scan needs an actual threshold.
-                    let level = if ui.scanning() {
-                        radio.squelch.max(1)
-                    } else {
-                        radio.squelch
-                    };
-                    dirty |= receiver.poll(if ui.listening_app() { 0 } else { level });
-                    dirty |= ui.fox_sample(receiver.strength);
-                    if receiver.open
-                        && level > 0
-                        && ui.screen() != Screen::Instrument
-                    {
-                        let side = &radio.vfo[receiver.side];
-                        ui.observe(side.frequency_10hz, side.channel, receiver.bars);
-                        history_changed = true;
-                    }
-                    // One tuner. Stay on a busy side until squelch closes.
-                    if ui.scanning() {
-                        if let Some(next) = ui.scan_poll(receiver.open, radio.catalog()) {
-                            radio.apply(next, scan_origin);
-                            *receiver = radio.tune(radio.active, now);
-                            dirty = true;
-                        } else if !ui.scanning() {
-                            // Stop on signal commits the tuned side, exactly like M.
-                            scan_origin = None;
-                            save_due = true;
-                            dirty = true;
+                    radio.squelch
+                };
+                dirty |= receiver.poll(level);
+                if receiver.open
+                    && level > 0
+                {
+                    let side = &radio.vfo[receiver.side];
+                    ui.observe(side.frequency_10hz, side.channel, receiver.bars);
+                    history_changed = true;
+                }
+                // One tuner. Stay on a busy side until squelch closes.
+                if ui.scanning() {
+                    if let Some(next) = ui.scan_poll(receiver.open, radio.catalog()) {
+                        radio.apply(next, scan_origin);
+                        *receiver = radio.tune(radio.active, now);
+                        dirty = true;
+                    } else if !ui.scanning() {
+                        // Stop on signal commits the tuned side, exactly like M.
+                        scan_origin = None;
+                        if radio.squelch == 0 {
+                            radio.thresholds = Squelch::OPEN;
+                            receiver.set_squelch(clearwave_storage::SQUELCH_OPEN);
                         }
-                    } else if ui.screen() != Screen::Instrument
-                        && ui.display_settings().dual_watch_layout
-                        && !receiver.open
-                        && now.wrapping_sub(receiver.since) >= 250
-                    {
-                        let next =
-                            Ui::next_watch(receiver.side, radio.vfo.map(|v| v.frequency_10hz));
-                        *receiver = radio.tune(next, now);
+                        save_due = true;
                         dirty = true;
                     }
+                } else if ui.display_settings().dual_watch_layout
+                    && !receiver.open
+                    && now.wrapping_sub(receiver.since) >= 250
+                {
+                    let next =
+                        Ui::next_watch(receiver.side, radio.vfo.map(|v| v.frequency_10hz));
+                    *receiver = radio.tune(next, now);
+                    dirty = true;
                 }
-            }
-            if ui.listening_app() && rx.is_some() && !rx_asleep {
-                dirty |= board::capture(&mut ui);
             }
             if rx.is_some() && ui.sound() != sound {
                 sound = ui.sound();
@@ -1448,9 +1410,10 @@ mod app {
                 && now.wrapping_sub(last_input) >= SAVE_IDLE_MS
                 && rx.is_some()
                 && !ui.scan_held()
-                && ui.screen() != Screen::Spectrum
-                && !ui.fm_seeking()
-                && (fm_on || !rx.as_ref().is_some_and(|r| r.open))
+                // Wait for a quiet moment, but never more than 10 s after the
+                // last key: a busy channel must not lose the owner's settings.
+                && (!rx.as_ref().is_some_and(|r| r.open)
+                    || now.wrapping_sub(last_input) >= 10_000)
             {
                 save_due = false;
                 history_changed = false;
@@ -1476,6 +1439,30 @@ mod app {
                     ui.voltage(radio.voltage);
                     dirty = true;
                 }
+            }
+            if ui.setup_requested() {
+                // The owner pressed M on the welcome screen: wipe to the clean
+                // layout, write the PMR446 starter set, then restart into it.
+                let _ = rx.take();
+                receive::sleep();
+                // SAFETY: the single-threaded main loop is the only user of CW_FRAME.
+                let frame = unsafe { &mut *core::ptr::addr_of_mut!(CW_FRAME) };
+                let mut shown = None;
+                let ok = crate::flash::Setup::open().is_some_and(|mut flash| {
+                    clearwave_storage::setup::set_up(&mut flash, &mut |p| {
+                        if shown != Some(p) {
+                            shown = Some(p);
+                            ui.setup_status(Some(p));
+                            ui.render_catalog(frame, radio.view(None), radio.catalog());
+                            display.present(frame.pages());
+                        }
+                    })
+                });
+                if ok {
+                    board::restart();
+                }
+                ui.setup_status(None);
+                dirty = true;
             }
             if dirty {
                 dirty = false;

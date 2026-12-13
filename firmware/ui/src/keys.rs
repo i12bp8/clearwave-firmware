@@ -7,8 +7,8 @@ pub(super) const ACTIONS: [&[u8]; 8] = [
     b"Tune",
     b"Channels",
     b"A/B",
-    b"Spectrum",
-    b"Last heard",
+    b"Apps",
+    b"Settings",
     b"Lock",
     b"Reverse",
 ];
@@ -84,7 +84,7 @@ impl Ui {
         self.keys.armed = false;
         self.keys.page = false;
     }
-    pub(super) fn side_action(&mut self, upper: bool, step: u32) -> Option<RadioRequest> {
+    pub(super) fn side_action(&mut self, upper: bool) -> Option<RadioRequest> {
         self.shortcut = true;
         match self.keys.values[if upper { 1 } else { 2 }] {
             0 => {
@@ -97,8 +97,8 @@ impl Ui {
             }
             2 => self.screen = Screen::Channels,
             3 => return Some(RadioRequest::SwitchVfo),
-            4 => self.open_tool(2, step),
-            5 => self.open_tool(3, step),
+            4 => self.open_apps(),
+            5 => { self.settings_row = 0; self.keys.page = false; self.screen = Screen::Settings; }
             7 => return Some(RadioRequest::ToggleReverse),
             _ => self.lock(),
         }

@@ -146,6 +146,9 @@ def identify(fd, session):
     data = exchange(fd, 0x0514, struct.pack("<I", session), 0x0515)
     reported = data[:16].split(b"\0", 1)[0] if len(data) == 36 else b""
     if reported not in ACCEPTED_FIRMWARE:
+        if reported == b"ClearWave s1" or re.fullmatch(rb"7\.\d\d\.\d\d", reported):
+            raise ValueError(f"{reported.decode()} uses Quansheng's stock memory map; "
+                             "back it up with the web installer, which reads that map")
         raise ValueError(f"Expected the Fusion v7.0.0 normal-mode protocol, got {reported!r}")
     if any(data[16:18]):
         raise ValueError("Radio reports a custom key or a lock screen")

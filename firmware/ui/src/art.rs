@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Original ClearWave pixel art: three fonts and the menu icons.
 //! Bitmaps are written as ASCII art and packed into lookup tables at compile
-//! time; bit 0 is the leftmost pixel of a row.
+//! time. Icons use one word per row, fonts use one bit per pixel.
 use crate::Framebuffer;
 
 /// Twelve columns by nine rows occupy nearly a square on the 4:5 LCD.
@@ -26,15 +26,15 @@ const fn icon(art: [&str; 9]) -> Icon {
 }
 
 pub(crate) const ICON_BANKS: Icon = icon([
-    "..########..",
-    "............",
-    ".##########.",
-    "............",
-    "############",
-    "#..........#",
-    "#..####....#",
-    "#..........#",
-    "############",
+    "##########..",
+    "#........#..",
+    "#.######.#.#",
+    "#........#.#",
+    "#.####...#.#",
+    "#........#.#",
+    "##########.#",
+    "...........#",
+    "..##########",
 ]);
 
 pub(crate) const ICON_POWER: Icon = icon([
@@ -152,35 +152,37 @@ impl Font {
     }
 }
 
-/// One glyph of up to sixteen columns.
+/// Pack rows contiguously, low bit first. Only the end of a glyph
+/// needs padding, which is always transparent.
 #[derive(Clone, Copy)]
-struct Glyph<const H: usize> {
+struct Glyph<const N: usize> {
     width: u8,
-    rows: [u16; H],
+    bits: [u8; N],
 }
 
-const fn glyph<const H: usize>(art: [&str; H]) -> Glyph<H> {
-    let mut rows = [0; H];
+const fn glyph<const H: usize, const N: usize>(art: [&str; H]) -> Glyph<N> {
+    let width = art[0].len();
+    assert!(width > 0 && width * H <= N * 8);
+    let mut bits = [0; N];
     let mut y = 0;
     while y < H {
         let row = art[y].as_bytes();
+        assert!(row.len() == width);
         let mut x = 0;
-        while x < row.len() {
+        while x < width {
             if row[x] == b'#' {
-                rows[y] |= 1 << x;
+                let i = y * width + x;
+                bits[i / 8] |= 1 << (i % 8);
             }
             x += 1;
         }
         y += 1;
     }
-    Glyph {
-        width: art[0].len() as u8,
-        rows,
-    }
+    Glyph { width: width as u8, bits }
 }
 
 const TINY_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.%-/:<>+ *";
-static TINY: [Glyph<5>; 46] = [
+static TINY: [Glyph<4>; 46] = [
     glyph([".#.", "#.#", "###", "#.#", "#.#"]),
     glyph(["##.", "#.#", "##.", "#.#", "##."]),
     glyph([".##", "#..", "#..", "#..", ".##"]),
@@ -231,7 +233,7 @@ static TINY: [Glyph<5>; 46] = [
 
 const UI_CHARS: &[u8] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .abcdefghijklmnopqrstuvwxyz,-_/:%<>'+*#?!@=";
-static UI: [Glyph<9>; 80] = [
+static UI: [Glyph<6>; 80] = [
     glyph([
         ".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#", ".....", ".....",
     ]),
@@ -459,7 +461,7 @@ static UI: [Glyph<9>; 80] = [
 ];
 
 const BIG_CHARS: &[u8] = b"0123456789._ :";
-static BIG: [Glyph<15>; 14] = [
+static BIG: [Glyph<19>; 14] = [
     glyph([
         "...####...",
         ".########.",
@@ -660,17 +662,17 @@ static BIG: [Glyph<15>; 14] = [
     ]),
 ];
 
-const MISSING: Glyph<9> = glyph([
+const MISSING: Glyph<6> = glyph([
     ".###.", "#...#", "...#.", "..#..", "..#..", ".....", "..#..", ".....", ".....",
 ]);
 
 /// Width and the row bits of `ch` in `font`, falling back to capitals and then `?`.
-fn lookup(font: Font, ch: u8) -> (u8, &'static [u16]) {
-    fn find<const H: usize>(
+fn lookup(font: Font, ch: u8) -> (u8, &'static [u8]) {
+    fn find<const N: usize>(
         chars: &[u8],
-        glyphs: &'static [Glyph<H>],
+        glyphs: &'static [Glyph<N>],
         ch: u8,
-    ) -> Option<&'static Glyph<H>> {
+    ) -> Option<&'static Glyph<N>> {
         chars
             .iter()
             .position(|&c| c == ch)
@@ -679,12 +681,12 @@ fn lookup(font: Font, ch: u8) -> (u8, &'static [u16]) {
     match font {
         Font::Tiny => {
             if let Some(g) = find(TINY_CHARS, &TINY, ch.to_ascii_uppercase()) {
-                return (g.width, &g.rows);
+                return (g.width, &g.bits);
             }
         }
         Font::Big => {
             if let Some(g) = find(BIG_CHARS, &BIG, ch) {
-                return (g.width, &g.rows);
+                return (g.width, &g.bits);
             }
         }
         Font::Ui => {}
@@ -692,7 +694,7 @@ fn lookup(font: Font, ch: u8) -> (u8, &'static [u16]) {
     let g = find(UI_CHARS, &UI, ch)
         .or_else(|| find(UI_CHARS, &UI, ch.to_ascii_uppercase()))
         .unwrap_or(&MISSING);
-    (g.width, &g.rows)
+    (g.width, &g.bits)
 }
 
 /// Width in pixels of `value` set in `font`, without trailing spacing.
@@ -715,11 +717,17 @@ pub(crate) fn text(
 ) -> usize {
     let mut cursor = x;
     for &ch in value {
-        let (width, rows) = lookup(font, ch);
-        for (dy, &row) in rows.iter().enumerate() {
-            for dx in 0..usize::from(width) {
-                if row & (1 << dx) != 0 {
+        let (width, bits) = lookup(font, ch);
+        let (mut dx, mut dy) = (0, 0);
+        for &byte in bits {
+            for bit in 0..8 {
+                if byte & (1 << bit) != 0 {
                     frame.fill(cursor + dx, y + dy, 1, 1, ink);
+                }
+                dx += 1;
+                if dx == usize::from(width) {
+                    dx = 0;
+                    dy += 1;
                 }
             }
         }

@@ -70,6 +70,10 @@ impl Ui {
     ) -> usize {
         let (count, capacity) = scan(&mut self.installed.apps);
         self.installed.len = count.min(MAX_INSTALLED);
+        if self.screen == Screen::Apps || (self.screen == Screen::Install && self.installed.back == Screen::Apps) {
+            self.app_index = self.app_index.min(self.installed.len.saturating_sub(1));
+            self.app_input = super::AppInput::Browsing;
+        }
         capacity.min(MAX_INSTALLED)
     }
 
@@ -83,25 +87,19 @@ impl Ui {
         self.installed.first = start + offset;
         for row in 0..count.min(3) {
             let pos = self.installed.first + row;
-            if let Some(i) = pos.checked_sub(super::APP_COUNT) {
-                self.installed.labels[row] = read(self.installed.apps[i]).unwrap_or([0; 16]);
-            }
+            self.installed.labels[row] = read(self.installed.apps[pos]).unwrap_or([0; 16]);
         }
     }
 
     pub(super) fn app_window(&self) -> (usize, usize, usize) {
-        let pos = super::app_position(self.app_index);
+        let pos = self.app_index;
         if let super::AppInput::First(d) = self.app_input {
-            let matches = super::matching_apps(d, self.app_total());
+            let matches = super::matching_apps(d, self.installed.len);
             let offset = pos.saturating_sub(matches.start).min(matches.len().saturating_sub(3));
             (matches.start, matches.len(), offset)
         } else {
-            let group = super::app_group(pos);
-            let start = super::GROUP_START[group];
-            let end = super::GROUP_START.get(group + 1).copied().unwrap_or(self.app_total());
-            let count = end - start;
-            let offset = (pos - start).saturating_sub(1).min(count.saturating_sub(3));
-            (start, count, offset)
+            let count = self.installed.len;
+            (0, count, pos.saturating_sub(1).min(count.saturating_sub(3)))
         }
     }
 
@@ -180,7 +178,7 @@ impl Ui {
             }
             (Stage::Review, Key::Exit | Key::Function) => {
                 self.installed.offer = None;
-                self.screen = Screen::Apps;
+                self.screen = self.installed.back;
                 Some(RadioRequest::InstallApp(false))
             }
             // EXIT stops an install in progress; the slot stays blank.

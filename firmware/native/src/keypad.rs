@@ -118,6 +118,14 @@ pub struct Keys {
 }
 
 impl Keys {
+    /// An installed app starts with its opening key already consumed. Pass
+    /// the key still down at launch (`scan()` on the radio) so a held M or
+    /// digit is not delivered as an immediate pause or speaker toggle.
+    pub fn after_launch(down: Option<Button>) -> Self {
+        let held = down.filter(|k| matches!(k, Button::Menu | Button::Digit(_)));
+        Self { candidate: held, held, ..Self::default() }
+    }
+
     pub fn update(&mut self, button: Option<Button>, now: u32) -> Option<Button> {
         if button != self.candidate {
             self.candidate = button;
@@ -170,6 +178,24 @@ mod tests {
             assert_eq!(keys.update(raw, t), None);
         }
         assert_eq!(keys.update(digit, 2015), digit);
+    }
+
+    #[test]
+    fn launch_key_is_consumed_until_released() {
+        for opener in [Button::Menu, Button::Digit(5)] {
+            let mut keys = Keys::after_launch(Some(opener));
+            for t in [0, 10, 900] {
+                assert_eq!(keys.update(Some(opener), t), None);
+            }
+            assert_eq!(keys.update(None, 901), None);
+            assert_eq!(keys.update(None, 910), None);
+            assert_eq!(keys.update(Some(opener), 911), None);
+            assert_eq!(keys.update(Some(opener), 916), Some(opener));
+        }
+        // Any other key held at launch is still delivered normally.
+        let mut keys = Keys::after_launch(Some(Button::Exit));
+        assert_eq!(keys.update(Some(Button::Exit), 0), None);
+        assert_eq!(keys.update(Some(Button::Exit), 5), Some(Button::Exit));
     }
 
     #[test]

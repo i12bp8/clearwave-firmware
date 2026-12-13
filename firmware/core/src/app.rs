@@ -26,7 +26,7 @@ pub const ASSET_MAX: u32 = 0x1000 - ASSET_OFFSET - 32;
 /// Apps are linked to run here: the first 4 KiB of RAM, kept free by the firmware.
 pub const CODE_BASE: u32 = 0x2000_0000;
 /// The interface level this firmware offers. Levels only ever add functions.
-pub const API_LEVEL: u16 = 1;
+pub const API_LEVEL: u16 = 2;
 pub const HEADER_BYTES: usize = 64;
 const MAGIC: &[u8; 4] = b"CWA1";
 const FUSION: &[u8; 4] = b"FAP1";
@@ -228,6 +228,12 @@ pub struct Api {
     pub store_save: extern "C" fn(buffer: *const u8) -> bool,
     /// The frequency the radio was on when the app started, 10 Hz units.
     pub frequency: extern "C" fn() -> u32,
+    // Level 2. Level 1 packages use only the prefix above.
+    pub broadcast: extern "C" fn(tenths: u16, audible: bool),
+    pub broadcast_locked: extern "C" fn() -> bool,
+    pub activity: extern "C" fn(index: u8) -> u32,
+    pub review_import: extern "C" fn(),
+
 }
 
 /// Size of an app's settings store, in bytes.

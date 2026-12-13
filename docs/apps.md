@@ -23,32 +23,21 @@ jump loop
 
 Use **Save source** to keep an editable .cw file and **Open** to load it. Each starter has its own draft in this browser. You can stay connected while previewing. The slider drives the simulated RSSI from 0 to 511. The bar scales that range to the remaining screen width. Download a .cwa package to keep the compiled app. To install, connect a radio running ClearWave, choose **Install** and confirm in Lab. A matching name replaces the previous app. A script cannot initiate transmission, write settings or run arbitrary native code.
 
-## Receiver examples
+### Draw a live instrument
 
-- **AIS RX** listens on one AIS channel at a time. ✱ switches channels. M holds or resumes the last position. It checks the frame checksum and handles message types 1, 2, 3, 18 and 19. For experiments only. Do not rely on it for navigation.
-- **SSTV RX** listens on the current FM frequency. ✱ chooses Robot 36, Robot 72, PD120 or PD180. Choose the mode before the picture starts. M clears and listens again. The monochrome image stays on the screen until reset or exit.
-- **Signal Meter** shows signal history. A signal peak alone does not establish a decoded weather or tire sensor reading.
+Choose **Signal Trail** and change the signal slider. Each call to `plot 30 B` adds a reading to a shared 64-sample history, drawn 16 pixels high from y = 30. Use `mhz 3 13 A` for a tuning value in 10 Hz units, `tiny 3 2 SIGNAL` for a label and `box 0 25 128 1` for a horizontal line. Use the insert buttons to edit your draft. Ctrl or Command with Enter restarts the preview.
 
-The decoders use the ADC. On a radio without silent capture, M explicitly opens filtered speaker audio. This path can lose fast data, especially AIS. EXIT cancels. Tests used synthetic signals. Actual reception still needs verification.
+**Morse preview** and **Chat preview** use a virtual receiver in the browser. Press M for a Morse example, or use the arrows for two preset chat messages. Change the text after `morse` or `message` to try your own. Use up to 24 ASCII characters and one event per frame. Morse accepts letters, digits and spaces. These commands exercise local message composition and display only. They do not model a radio link or produce RF. You can save the source. Packaging and installation are disabled for these prototypes.
 
-## Installable apps
+## Test a local app
 
-Installable apps stay on the radio after a restart and appear under Apps → Installed (M 5, then ✱). Each one is native Cortex-M0+ code with full access to the radio. The radio checks for damage, not intent, so install only apps you trust.
+Open **Apps → Test a local app** in Lab and choose one trusted `.cwa` file. Lab checks the size, format and checksums locally. You can inspect the name, version and SHA-256 without a cable. **Clear** forgets the selection. Neither selection nor installation adds it to the catalog.
 
-### Install from Radio Lab
+**Install for testing** writes to a connected radio after confirmation. A matching name replaces the previous package. Native code has full device access. Keep the affected radio off if a cable connection has caused transmission.
 
-1. Connect the radio in [Radio Lab](https://i12bp8.github.io/clearwave-site/lab/#apps) and open **Apps**.
-2. Choose **Install** and confirm in Lab. Tick *Don't ask again* to skip the question on this computer. Lab checks the download against its catalog, and the radio shows progress while it installs. If the transfer stops, the radio gives up after five seconds and EXIT cancels at any time; the app is only added once every byte has arrived and verified, so nothing half-installed can launch. The result screen returns to where you were on its own.
+## Use the Rust SDK
 
-**Capacity** is up to 64 installed apps, separate from the built-in tools. Lab reads the actual count and available space from the radio. Each package has a 64-byte header, up to 4,092 bytes of code and up to 4,000 bytes of assets. Protected or unrecognized headers reduce the number of usable slots. At capacity you can still update a matching title.
-
-**Removing apps.** Open **Installed on this radio** under Apps in Radio Lab. It lists every ClearWave app and every app left behind by the firmware your radio ran before, with how many slots are free or protected. Those older apps share the same 64 slots, which is why a radio can show *No free app space* with no ClearWave apps installed. Choose **Remove** and confirm in the browser to erase that app and its settings. When apps from your previous firmware or data ClearWave does not recognize take up slots, Lab offers **Free slots** to clear all of it at once, so all 64 slots are available. ClearWave apps already installed are kept. **Save a copy first** downloads those slots before anything is erased. Slots ClearWave does not recognize are listed with their first bytes so you can see what is there; only **Free slots** erases them. The radio checks each slot again right before erasing it, and slots ClearWave does not recognize are never offered. A removed app from your previous firmware comes back only by reinstalling it with that firmware's own tools.
-
-The radio reuses the slot of an app with the same name, so its settings carry over on an update. Otherwise it uses a blank slot. An install never erases a slot holding an app from another firmware; only an approved removal does. The header goes in last, after both checksums match, so a partial download cannot be launched. An interrupted update can lose the previous copy.
-
-### Write one
-
-Download the SDK from Create or clone [ClearWave apps](https://github.com/i12bp8/clearwave-apps). Apps live in `radio-apps/`. Copy `radio-apps/signal-meter`, add it to the workspace, and give it a title under `[package.metadata.clearwave]`.
+Download the SDK from Create. From its root, run `python3 tools/clearapp.py new Laps --github YOUR_LOGIN`. This creates a private project under `radio-apps/laps`. Run `cargo generate-lockfile --offline` inside `radio-apps`, then `bash tools/build_apps.sh` from the root with the pinned Rust toolchain, the thumbv6m-none-eabi target and Arm binutils. The following example can replace the generated main file.
 
 ```rust
 #![no_std]
@@ -70,28 +59,25 @@ fn main(radio: Radio) {
 }
 ```
 
-`tools/build_apps.sh` builds every app, packages it with `tools/pack_app.py` and writes `simulator/web/apps/catalog.json`, which the Lab installs from.
+Packages and their candidate list go to `target/app-candidates/`. The site includes only entries in its separately reviewed catalog. A change to a reviewed package invalidates the digest and stops staging.
 
 | Call | What it does |
 | --- | --- |
 | `key`, `now_ms`, `delay_ms` | Debounced key presses, time and waiting |
 | `clear`, `fill`, `text`, `present` | Draw on the 128 × 64 screen, then show it |
-| `tune`, `rssi`, `speaker` | Receive from 1.8 to 1300 MHz in FM, AM or USB, read signal strength, play audio |
+| `tune`, `rssi`, `speaker` | Receive from 18 to 1300 MHz in FM, AM or USB, read signal strength, play audio |
 | `audio_open`, `audio_sample`, `audio_close` | Sample received audio (12 bits, centred on 2048) for decoders. Use decoder_input for silent FM or wide discriminator audio |
 | `asset_read` | Read up to 4 KB of packaged data |
 | `load`, `save` | 32 bytes of settings, written safely like a channel edit |
 | `frequency` | The radio's frequency when the app started |
+| `activity` | Read a recent receive frequency by index |
+| `broadcast`, `broadcast_locked` | Tune the FM broadcast chip and check station lock |
+| `review_import` | Request the channel import prompt. Only M on the radio can grant access |
+
+The SDK targets API level 2.
 
 There is no transmit call. Limits: 4092 bytes of code, no static variables (keep state on the stack or in the settings), 64 physical slots of 8 KiB. A panic shows *App stopped* and the radio needs a restart.
 
-### Format
+### Share with the community
 
-A package (`.cwa`) is a 64-byte header, the assets, then the code, exactly as the Lab streams it. The header holds `CWA1`, the API level, code and asset lengths and CRC-32s, the entry point, the link address `0x20000000`, a 16-byte name, an 8-byte version and its own CRC-32. The radio copies the code into the first 4 KB of RAM and calls the entry point with the API table. `firmware/core/src/app.rs` defines both, and the SDK compiles that same file, so they cannot drift apart.
-
-The read-only inventory request `0x7C13` takes a start index. Reply `0x7C94` contains the count, usable capacity, start index and page length followed by up to seven 16-byte titles.
-
-After confirmation in Lab, `0x7C10` offers the header. The radio sends `0x7C90` and, if accepted, `0x7C91` when it has prepared the slot. Each `0x7C11` frame carries up to 128 bytes at a stream offset. The radio replies with `0x7C92` and the next offset. The final request is `0x7C12` (reply `0x7C93`).
-
-Starting with beta.7, the radio checks each erased sector and reads back each programmed block before advancing the offset. If a data block fails, the radio replies with status 6 and the unchanged offset, then stops without retrying. For example, a failed second 128-byte block leaves the offset at 128. The header stays blank. An update can lose the old copy as soon as the slot is erased.
-
-The read-only slot map `0x7C15` takes a start slot; reply `0x7C96` contains the start slot and page length followed by up to seven records of a kind byte (0 blank, 1 ClearWave, 2 previous firmware, 3 unrecognized, 4 unreadable) and a 16-byte title. For an unrecognized slot the 16 bytes are its first raw bytes instead of a title. Removal `0x7C14` sends a slot and its 16-byte title; `0x7C16` with the count of previous-firmware apps asks to remove them all, `0x7C18` with that count and the count of unrecognized slots frees both, and `0x7C97` then also carries how many slots were erased. `0x7C19` with a slot and a 16-bit offset reads 128 bytes of that slot (reply `0x7C99`). Reply `0x7C95` says whether the radio accepted (0), is busy or locked (1) or found no matching app (10). After erasing, `0x7C97` reports removed (9) or failed (6).
+Test the exact package in **Apps → Test a local app**. Add a short description, a 128 × 64 screenshot and a button guide to help people use it. See [the FM Radio manifest](https://github.com/i12bp8/clearwave-apps/blob/main/radio-apps/fm-radio/Cargo.toml) for the button metadata. Follow the [submission guide](https://github.com/i12bp8/clearwave-apps/blob/main/CONTRIBUTING.md) to request a review. A local test never publishes your app.

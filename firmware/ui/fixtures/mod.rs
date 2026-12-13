@@ -54,6 +54,8 @@ pub const RADIO: RadioView<'static> = RadioView {
 };
 
 pub const VIEWS: &[(&str, &[Key])] = &[
+    ("apps_empty", &[Key::Menu, Key::Digit(5)]),
+    ("banks", &[Key::Menu, Key::Digit(6)]),
     ("radio", &[]),
     ("launcher", &[Key::Menu]),
     ("channels", &[Key::Menu, Key::Menu, Key::Down, Key::Down]),

@@ -11,6 +11,8 @@ use clearwave_ui::tones::{Tone, ToneDetector};
 const CLOCK: u32 = 1 << 8;
 const DATA: u32 = 1 << 9;
 const SELECT: u32 = 1 << 9;
+// Fusion BK4819_GPIO6_PIN2_GREEN is output index 5 (0x40 >> 5).
+const GREEN_LED: u16 = 0x02;
 pub(crate) const SPEAKER: u32 = 1 << 8;
 
 fn shift(value: u32, bits: u32) {
@@ -94,6 +96,34 @@ pub fn init() {
     ] {
         send(reg, value);
     }
+    // The rest of Fusion v7.0.0 `BK4819_Init` for the V3's BK4829. A reset
+    // leaves these at defaults that are wrong for this board: without 0x40
+    // the transmitter sends a carrier with no deviation (no voice), and
+    // without the RF and band-threshold setup (0x1C-0x1F, 0x3E) reception
+    // reads a high RSSI on noise. Registers ClearWave sets per tune (0x28
+    // noise gate, 0x2A, 0x07, 0x46 VOX) are overwritten there as before.
+    for (reg, value) in [
+        (0x40, 0x3516), // transmit deviation enabled, 0x516
+        (0x1c, 0x07c0),
+        (0x1d, 0xe555),
+        (0x1e, 0x4c58),
+        (0x1f, 0xc65a),
+        (0x3e, 0x94c6), // VHF/UHF band threshold
+        (0x19, 0x1041), // microphone AGC
+        (0x2a, 0x6600),
+        (0x46, 0x600a),
+        (0x4a, 0x5430),
+        (0x07, 0x61ce),
+    ] {
+        send(reg, value);
+    }
+    // DTMF detector coefficients, Fusion's table.
+    for (i, c) in [111u16, 107, 103, 98, 80, 71, 58, 44, 65, 55, 37, 23, 228, 203, 181, 159]
+        .into_iter()
+        .enumerate()
+    {
+        send(0x09, (i as u16) << 12 | c);
+    }
 }
 
 /// The owner's Sound settings, applied at every tune. Single-threaded main
@@ -123,17 +153,65 @@ pub fn sleep() {
     send(0x37, 0x1d00);
 }
 
+// The BK4829 reports loss of mute (bit 2) on a carrier, and mute
+// found (bit 3) when it disappears. VOX uses the next pair of bits.
+pub const SQUELCH_EVENTS: u16 = 0x0c;
+pub const VOX_EVENTS: u16 = 0x30;
+
+/// The two consumers poll at different rates. Preserve the latest event for
+/// each detector, including when both report in one interrupt. Bound the
+/// drain so a stuck interrupt cannot stall the keypad or transmit timeout.
+pub fn take_events(mask: u16) -> u16 {
+    static mut PENDING: u16 = 0;
+    // SAFETY: the single-threaded main loop is the only caller.
+    let mut pending = unsafe { PENDING };
+    for _ in 0..8 {
+        let status = sample(0x0c);
+        if status & 1 == 0 {
+            break;
+        }
+        if status == 0xffff {
+            pending = 0x28; // disconnected bus: mute and release VOX
+            break;
+        }
+        send(0x02, 0);
+        let events = sample(0x02);
+        for pair in [SQUELCH_EVENTS, VOX_EVENTS] {
+            if events & pair != 0 {
+                pending = (pending & !pair) | (events & pair);
+            }
+        }
+    }
+    // SAFETY: as above.
+    unsafe { PENDING = pending & !mask };
+    pending & mask
+}
+
+/// Program the chip's own squelch with Fusion's thresholds (RSSI open and
+/// close, noise open and close, glitch close and open), as `BK4819_SetupSquelch`.
+fn set_squelch(t: [u8; 6]) {
+    let [rssi_open, rssi_close, noise_open, noise_close, glitch_close, glitch_open] =
+        t.map(u16::from);
+    send(0x4d, 0xa000 | glitch_close);
+    // Open delay 5, close delay 3, as Fusion and stock BK4829.
+    send(0x4e, 1 << 14 | 5 << 11 | 3 << 9 | 1 << 8 | glitch_open);
+    send(0x4f, noise_close << 8 | noise_open);
+    send(0x78, rssi_open << 8 | rssi_close);
+}
+
 pub struct Receiver {
     pub side: usize,
     pub open: bool,
     pub bars: u8,
-    pub strength: u16,
     pub since: u32,
     audio: u16,
     tones: ToneDetector,
     /// Tone squelch: audio opens only when this code is heard.
     code: Code,
-    carrier: bool,
+    thresholds: [u8; 6],
+    rx_gpio: u16,
+    /// The chip's squelch says a signal is present.
+    signal: bool,
 }
 
 impl Receiver {
@@ -143,6 +221,7 @@ impl Receiver {
         mode: Modulation,
         narrow: bool,
         squelch_code: Code,
+        squelch: [u8; 6],
         now: u32,
     ) -> Self {
         clear(GPIOA, SPEAKER);
@@ -152,7 +231,8 @@ impl Receiver {
         let usb = mode == Modulation::Usb;
         // BK4829 GPIO0 enables reception independently of the two LNA paths.
         let lna = if hz10 < 28_000_000 { 0x04 } else { 0x08 };
-        send(0x33, 0x9000 | 0x40 | lna);
+        let rx_gpio = 0x9040 | lna;
+        send(0x33, rx_gpio);
         send(0x38, hz10 as u16);
         send(0x39, (hz10 >> 16) as u16);
         send(0x31, (sample(0x31) & !1) | u16::from(am));
@@ -184,6 +264,14 @@ impl Receiver {
         send(0x07, 0x2000 | 0x01ce);
         send(0x3d, if usb { 0 } else { 0x2aab });
         send(0x73, (sample(0x73) & !16) | if am || usb { 16 } else { 0 });
+        send(0x70, 0); // disable tone generators on return to RX
+        set_squelch(squelch);
+        // Squelch events on, VOX events kept; forget a previous channel's.
+        let _ = take_events(SQUELCH_EVENTS);
+        let mask = SQUELCH_EVENTS;
+        #[cfg(feature = "transmit")]
+        let mask = mask | (sample(0x3f) & VOX_EVENTS);
+        send(0x3f, mask);
         send(0x37, 0x9f1f);
         send(0x30, 0);
         send(0x30, 0xbff1); // receive link, PLL, AF and receive DSP
@@ -191,44 +279,57 @@ impl Receiver {
             side,
             open: false,
             bars: 0,
-            strength: 0,
             since: now,
             audio: if usb { 0x6542 } else { 0x6142 },
             tones: ToneDetector::new(),
             code: squelch_code,
-            carrier: false,
+            thresholds: squelch,
+            rx_gpio,
+            signal: false,
         }
     }
 
-    /// Sample the sweep without opening the amplifier at every frequency.
-    pub fn spectrum_level(&self) -> u8 {
-        let raw = sample(0x67);
-        if raw == 0xffff {
-            0
-        } else {
-            (((raw & 511).saturating_sub(90)) / 12).min(8) as u8
-        }
+    pub fn set_squelch(&mut self, thresholds: [u8; 6]) {
+        self.thresholds = thresholds;
+        set_squelch(thresholds);
     }
 
-    /// Provisional raw RSSI levels. Allow 3 dB of hysteresis before closing.
-    /// With a squelch code, a carrier opens audio only once its code is heard.
+    /// The chip's squelch, with this radio's calibrated RSSI, noise and
+    /// glitch thresholds, decides when a carrier is present; level 0 (monitor)
+    /// always opens. With a squelch code, a carrier opens audio only once its
+    /// code is heard.
     pub fn poll(&mut self, level: u8) -> bool {
+        let events = take_events(SQUELCH_EVENTS);
         let raw = sample(0x67);
         let valid = raw != 0xffff;
         let strength = if valid { raw & 511 } else { 0 };
+        match events {
+            0x04 => self.signal = true,
+            0x08 => self.signal = false,
+            SQUELCH_EVENTS => {
+                // Both edges latched between polls. Their order is lost.
+                // Require a clean carrier on both sides of the hysteresis
+                // window. RSSI alone cannot distinguish strong interference.
+                let [on, off, noise_on, noise_off, glitch_off, glitch_on] = self.thresholds;
+                let noise = sample(0x65);
+                let glitch = sample(0x63);
+                self.signal = valid && noise != 0xffff && glitch != 0xffff
+                    && strength >= u16::from(on.max(off))
+                    && noise & 127 <= u16::from(noise_on.min(noise_off))
+                    && glitch & 255 <= u16::from(glitch_on.min(glitch_off));
+            }
+            _ => {}
+        }
         let bars = (strength.saturating_sub(90) / 12).min(8) as u8;
-        let threshold = 90 + 8 * u16::from(level) - if self.carrier { 6 } else { 0 };
-        let carrier = valid && (level == 0 || strength >= threshold);
+        let carrier = valid && (level == 0 || self.signal);
         let tone_changed = if carrier {
             self.tones.update(sample(0x68), sample(0x69), sample(0x6a))
         } else {
             self.tones.reset()
         };
-        self.carrier = carrier;
         // Monitor (level 0) bypasses tone squelch, as it does carrier squelch.
         let open = carrier && (level == 0 || self.code.matches(self.tones.heard()));
         let changed = self.bars != bars || self.open != open;
-        self.strength = strength;
         self.bars = bars;
         if open != self.open {
             if open {
@@ -238,6 +339,7 @@ impl Receiver {
                 clear(GPIOA, SPEAKER);
                 send(0x47, 0x6042);
             }
+            send(0x33, self.rx_gpio | if open { GREEN_LED } else { 0 });
             self.open = open;
         }
         changed || tone_changed
@@ -246,7 +348,7 @@ impl Receiver {
     /// Fast-scan probe (Fusion's FAST pre-check): let the glitch indicator
     /// settle, discard the first RSSI read after tuning, then ask whether the
     /// level is within 4 dB of the squelch threshold. False means quiet.
-    pub fn likely_signal(&self, level: u8) -> bool {
+    pub fn likely_signal(&self) -> bool {
         for _ in 0..50 {
             if sample(0x63) & 0xff < 200 {
                 break;
@@ -255,7 +357,7 @@ impl Receiver {
         }
         let _ = sample(0x67);
         let raw = sample(0x67);
-        raw != 0xffff && (raw & 511) + 8 >= 90 + 8 * u16::from(level)
+        raw != 0xffff && (raw & 511) + 8 >= u16::from(self.thresholds[0])
     }
 
     /// The CTCSS tone or DCS code heard on the open signal, if any.

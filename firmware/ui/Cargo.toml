@@ -7,4 +7,3 @@ publish = false
 
 [dependencies]
 clearwave-core = { path = "../core" }
-clearwave-apps = { path = "../apps" }

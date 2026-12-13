@@ -49,10 +49,16 @@ impl Uart {
         Self { read: 0 }
     }
 
+    /// Check for activity without consuming the byte. The main loop can
+    /// then stop an active transmission before servicing the first request.
+    pub fn pending(&self) -> bool {
+        let written = RING - (read(DMA1_CH2 + 0x04) as usize % (RING + 1));
+        self.read != written % RING
+    }
+
     /// The next received byte, if any.
     pub fn byte(&mut self) -> Option<u8> {
-        let written = RING - (read(DMA1_CH2 + 0x04) as usize % (RING + 1));
-        if self.read == written % RING {
+        if !self.pending() {
             return None;
         }
         // SAFETY: DMA writes other slots; this one was completed before CNDTR moved.

@@ -84,8 +84,12 @@ pub struct Display {
 }
 
 impl Display {
-    pub fn from_logo(logo: &[u8; 1024]) -> Self {
-        Self { shown: *logo }
+    /// Unpack the boot logo, show it, and remember it as the shown frame.
+    pub fn logo() -> Self {
+        let mut shown = [0; 1024];
+        crate::logo::unpack(&mut shown);
+        blit(&shown);
+        Self { shown }
     }
 
     pub fn present(&mut self, next: &[u8; 1024]) {

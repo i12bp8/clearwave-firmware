@@ -2,8 +2,9 @@
 //! Driver for the PY25Q16 SPI flash on SPI2 (PA0 clock, PA1 data out, PA2 data
 //! in, PA3 chip select). Reads anywhere. Erase and program are confined to
 //! [`Journal`]'s two settings sectors, the channel-edit staging sectors, the
-//! active bank's channel sectors and the installed-app area. Calibration,
-//! settings, the logo and Fusion's own apps are never written.
+//! active bank's channel sectors and the installed-app area. The owner's
+//! first-start setup ([`Setup`]) alone may wipe the old firmware's data; it
+//! never touches calibration.
 
 use clearwave_storage::FlashRead;
 
@@ -76,6 +77,7 @@ fn read_bytes(address: u32, out: &mut [u8]) -> bool {
 
 /// Channel edits: only ClearWave's two staging sectors and a configuration
 /// bank's channel, name and attribute sectors can be erased or programmed.
+
 /// `clearwave_storage::edit` stages every rewrite so a power cut cannot lose
 /// a sector.
 fn edit_allowed(address: u32) -> bool {
@@ -84,6 +86,7 @@ fn edit_allowed(address: u32) -> bool {
         || sector == clearwave_storage::STAGE_INTENT
         || (0..5)
             .any(|bank| clearwave_storage::editable(clearwave_storage::bank_base(bank), sector))
+
         || app_sector(sector)
 }
 
@@ -104,6 +107,34 @@ impl clearwave_storage::FlashWrite for SpiFlash {
 
     fn program(&mut self, address: u32, data: &[u8]) -> bool {
         edit_allowed(address) && program_page(address, data)
+    }
+}
+
+/// The first-start setup's own handle. Only the owner's M on the welcome
+/// screen creates one. It may erase the ranges in
+/// [`clearwave_storage::setup::WIPE`] and the setup sector, and program only
+/// the starter pages and the setup record; calibration is outside both.
+pub struct Setup(SpiFlash);
+
+impl Setup {
+    pub fn open() -> Option<Self> {
+        SpiFlash::open().map(Self)
+    }
+}
+
+impl FlashRead for Setup {
+    fn read(&mut self, address: u32, out: &mut [u8]) -> bool {
+        self.0.read(address, out)
+    }
+}
+
+impl clearwave_storage::FlashWrite for Setup {
+    fn erase(&mut self, address: u32) -> bool {
+        clearwave_storage::setup::wipe_sector(address) && erase_sector(address)
+    }
+
+    fn program(&mut self, address: u32, data: &[u8]) -> bool {
+        clearwave_storage::setup::program_target(address) && program_page(address, data)
     }
 }
 

@@ -5,6 +5,7 @@
 use core::ptr::{read_volatile, write_volatile};
 
 pub const SCB_VTOR: usize = 0xE000_ED08;
+pub const SCB_AIRCR: usize = 0xE000_ED0C;
 pub const SYST_CSR: usize = 0xE000_E010;
 pub const SYST_RVR: usize = 0xE000_E014;
 pub const SYST_CVR: usize = 0xE000_E018;

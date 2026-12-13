@@ -2,7 +2,6 @@
 //! ClearWave's visual language: sentence-case type, medium-weight numerals, whitespace
 //! instead of rules and boxes, and one filled element, the rounded selection pill.
 //! Nothing relies on square pixels; the UV-K5 LCD pixel is 4 wide by 5 tall.
-use clearwave_apps::App;
 use clearwave_core::cw_format_frequency_v1;
 
 use crate::art::{
@@ -58,41 +57,6 @@ pub(crate) fn screen(
             ];
             settings_page(frame, b"About", &rows, 4, Some(b"EXIT BACK"));
         }
-        Screen::Fm => {
-            header(frame, b"FM radio");
-            if ui.fm.entry > 0 {
-                let mut typed = Line::new();
-                typed.push(decimal(u32::from(ui.fm.entry)).as_slice());
-                centered(frame, Font::Big, 16, typed.as_slice());
-                centered(frame, Font::Tiny, 58, b"M TUNE   * DELETE");
-            } else {
-                frequency(frame, u32::from(ui.fm.station) * 10_000, 16);
-                if ui.fm.seeking() {
-                    centered(frame, Font::Ui, 38, b"Seeking...");
-                    centered(frame, Font::Tiny, 58, b"EXIT CANCEL");
-                } else {
-                    let label: &[u8] = if ui.fm.empty_band {
-                        b"No station found"
-                    } else if ui.fm.marked() {
-                        b"Saved"
-                    } else {
-                        b"Broadcast FM"
-                    };
-                    centered(frame, Font::Ui, 35, label);
-                    centered(
-                        frame,
-                        Font::Tiny,
-                        48,
-                        if ui.fm.marked() {
-                            b"M REMOVE    * NEXT SAVED"
-                        } else {
-                            b"M SAVE    * NEXT SAVED"
-                        },
-                    );
-                    centered(frame, Font::Tiny, 57, b"UP DOWN TUNE   SIDE 1 SEEK");
-                }
-            }
-        }
         Screen::Radio => draw_radio(ui, frame, radio, channels),
         Screen::Launcher => draw_launcher(ui, frame),
         Screen::Banks => draw_bank(ui, frame, channels.active_bank()),
@@ -100,9 +64,6 @@ pub(crate) fn screen(
         Screen::Controls => draw_controls(ui, frame, radio.controls),
         Screen::Settings => draw_settings(ui, frame),
         Screen::Scan | Screen::Scanning | Screen::Range => draw_scan(ui, frame, radio, channels),
-        Screen::Spectrum => draw_spectrum(ui, frame),
-        Screen::Heard => draw_heard(ui, frame, channels),
-        Screen::Instrument => draw_instrument(ui, frame, radio),
         Screen::Cable => {
             header(frame, b"Cable import");
             let (title, hint): (&[u8], &[u8]) = match ui.cable {
@@ -115,19 +76,41 @@ pub(crate) fn screen(
             centered(frame, Font::Tiny, 37, b"ACTIVE BANK ONLY");
             centered(frame, Font::Tiny, 57, hint);
         }
+        Screen::Setup => draw_setup(ui, frame),
         Screen::Apps => draw_apps(ui, frame),
-        Screen::App => {
-            if let Some(app) = &ui.app {
-                let view = app.view();
-                header(frame, super::app_name(ui.app_index));
-                centered(frame, Font::Big, 17, view.digits.trim_ascii());
-                centered(frame, Font::Ui, 38, view.caption);
-                centered(frame, Font::Tiny, 56, view.hint);
-            }
-        }
     }
     if ui.settings.inverted {
         frame.invert();
+    }
+}
+
+/// First start: one press sets every radio up the same way.
+fn draw_setup(ui: &Ui, frame: &mut Framebuffer) {
+    match ui.setup {
+        0 => {
+            header(frame, b"Welcome");
+            centered(frame, Font::Ui, 16, b"Start fresh?");
+            centered(frame, Font::Tiny, 31, b"ERASES OLD CHANNELS");
+            centered(frame, Font::Tiny, 38, b"SETTINGS AND APPS");
+            centered(frame, Font::Tiny, 45, b"KEEPS CALIBRATION");
+            centered(frame, Font::Tiny, 57, b"M START   EXIT LATER");
+        }
+        3 => {
+            header(frame, b"Setup");
+            centered(frame, Font::Ui, 18, b"Setup stopped");
+            centered(frame, Font::Tiny, 36, b"CALIBRATION IS KEPT");
+            centered(frame, Font::Tiny, 57, b"RESTART TO TRY AGAIN");
+        }
+        _ => {
+            header(frame, b"Setting up");
+            let mut line = Line::new();
+            line.push(decimal(u32::from(ui.setup_progress)).as_slice());
+            line.push(b"%");
+            centered(frame, Font::Ui, 18, line.as_slice());
+            frame.fill(14, 34, 100, 1, true);
+            frame.fill(14, 33, usize::from(ui.setup_progress), 3, true);
+            centered(frame, Font::Tiny, 47, b"KEEP THE RADIO ON");
+        }
     }
 }
 
@@ -219,7 +202,7 @@ fn battery(frame: &mut Framebuffer, percent: u8, receiving: bool) {
 }
 
 fn header(frame: &mut Framebuffer, title: &[u8]) {
-    text(frame, Font::Ui, 1, 1, title, true);
+    text(frame, Font::Ui, 4, 1, title, true);
 }
 
 // ---------------------------------------------------------------- radio
@@ -309,9 +292,7 @@ fn draw_radio(
                 active.signal_segments
             },
         );
-        if let Some(message) = ui.alert() {
-            centered(frame, Font::Tiny, 39, message);
-        } else if active.receiving || other.receiving {
+        if active.receiving || other.receiving {
             let source = if other.receiving { other_label } else { label };
             let mut line = Line::new();
             line.push(&[b'R', b'X', b' ', source[0]]);
@@ -354,9 +335,7 @@ fn draw_radio(
     } else {
         details.push(trimmed(&step_label(radio.controls.step_10hz)));
     }
-    if let Some(message) = ui.alert() {
-        centered(frame, Font::Tiny, 39, message);
-    } else if active.repeater.is_set() || ui.heard_tone.is_some() && active.receiving {
+    if active.repeater.is_set() || ui.heard_tone.is_some() && active.receiving {
         centered(frame, Font::Ui, 37, details.as_slice());
     } else {
         let end = chip(frame, 2, 36, mode(active.modulation), true);
@@ -528,7 +507,7 @@ fn menu_entry(screen: Screen) -> (&'static [u8], &'static Icon) {
         Screen::Settings => (b"Settings", &ICON_DISPLAY),
         Screen::Scan => (b"Scan", &ICON_SCAN),
         Screen::Apps => (b"Apps", &ICON_APPS),
-        Screen::Banks => (b"Channel banks", &ICON_BANKS),
+        Screen::Banks => (b"Channel bank", &ICON_BANKS),
         Screen::Power => (b"Battery", &ICON_POWER),
         Screen::Transmit => (b"Transmit", &ICON_TX),
         Screen::Edit => (b"Edit channel", &ICON_EDIT),
@@ -950,8 +929,7 @@ fn draw_install(ui: &Ui, frame: &mut Framebuffer) {
             centered(frame, Font::Tiny, 57, b"KEEP THE CABLE CONNECTED");
         }
         Stage::Finished(true) => {
-            centered(frame, Font::Tiny, 37, b"FIND IT UNDER APPS");
-            centered(frame, Font::Tiny, 46, b"INSTALLED GROUP");
+            centered(frame, Font::Tiny, 37, b"M 5   OPEN APPS");
         }
         Stage::Finished(false) => {
             centered(frame, Font::Tiny, 37, b"NOTHING WAS CHANGED");
@@ -961,20 +939,25 @@ fn draw_install(ui: &Ui, frame: &mut Framebuffer) {
 }
 
 fn draw_apps(ui: &Ui, frame: &mut Framebuffer) {
-    use super::{AppInput, app_group, app_id, app_position};
-    let pos = app_position(ui.app_index);
-    let group = app_group(pos);
+    use super::AppInput;
+    if ui.installed.len == 0 {
+        draw_icon(frame, 58, 8, &ICON_APPS, true);
+        centered(frame, Font::Ui, 23, b"No apps yet");
+        centered(frame, Font::Ui, 37, b"Install apps from Lab");
+        centered(frame, Font::Tiny, 56, b"EXIT BACK");
+        return;
+    }
+    let pos = ui.app_index;
     let (start, count, offset) = ui.app_window();
     let focus = if let AppInput::First(_) = ui.app_input {
         if count == 0 {
             centered(frame, Font::Ui, 25, b"No matches");
         }
-        text(frame, Font::Tiny, 5, 2, b"APP NUMBER", true);
+        text(frame, Font::Tiny, 5, 2, b"OPEN BY NUMBER", true);
         None
     } else {
-        let title: &[u8] =
-            [b"APPS / RADIO" as &[u8], b"APPS / DECODE", b"APPS / TOOLS", b"APPS / INSTALLED"][group];
-        nav_header(frame, title, group, ui.app_groups());
+        nav_header(frame, b"APPS", 0, 0);
+        right_aligned(frame, Font::Tiny, 100, 2, b"INSTALLED");
         Some(pos)
     };
     if count > 3 {
@@ -989,7 +972,6 @@ fn draw_apps(ui: &Ui, frame: &mut Framebuffer) {
     }
     for slot in 0..count.min(3) {
         let i = start + offset + slot;
-        let id = app_id(i);
         let code = (i + 1) as u8;
         let y = nav_row(
             frame,
@@ -997,14 +979,14 @@ fn draw_apps(ui: &Ui, frame: &mut Framebuffer) {
             Some(i) == focus,
             &[b'0' + code / 10, b'0' + code % 10],
         );
-        text(frame, Font::Ui, 8, y, ui.app_label(id), Some(i) != focus);
-        if id < super::APP_COUNT && !super::is_tool(id) && ui.parked[super::app_slot(id)].is_some() {
-            frame.fill(96, y + 3, 3, 3, Some(i) != focus);
-        }
+        let label = super::installed::trimmed(&ui.installed.labels[slot]);
+        let font = if measure(Font::Ui, label) > 94 { Font::Tiny } else { Font::Ui };
+        text(frame, font, 8, y, label, Some(i) != focus);
     }
     match ui.app_input {
         AppInput::Browsing => {
-            text(frame, Font::Tiny, 5, 57, b"* GROUP", true);
+            let tip: &[u8] = if count > 3 { b"* PAGE" } else { b"EXIT BACK" };
+            text(frame, Font::Tiny, 5, 57, tip, true);
             right_aligned(frame, Font::Tiny, 119, 57, b"M OPEN");
         }
         AppInput::First(d) => {
@@ -1013,7 +995,7 @@ fn draw_apps(ui: &Ui, frame: &mut Framebuffer) {
             frame.fill(35, 62, 6, 1, true);
             right_aligned(frame, Font::Tiny, 119, 57, b"EXIT CANCEL");
         }
-        AppInput::Invalid => centered(frame, Font::Tiny, 57, b"NO SUCH APP   TRY AGAIN"),
+        AppInput::Invalid => centered(frame, Font::Tiny, 57, b"NO MATCH   TRY AGAIN"),
     }
 }
 
@@ -1038,7 +1020,7 @@ fn list(frame: &mut Framebuffer, selected: usize, count: usize) -> (usize, usize
 /// Draws the row background and returns the ink for its text.
 fn row(frame: &mut Framebuffer, y: usize, right: usize, selected: bool) -> bool {
     if selected {
-        pill(frame, 0, y, right, ROW, true);
+        pill(frame, 1, y, right - 2, ROW, true);
     }
     !selected
 }
@@ -1079,8 +1061,16 @@ fn draw_channels(ui: &Ui, frame: &mut Framebuffer, channels: &(impl ChannelCatal
         channels.count()
     };
     if count == 0 {
-        centered(frame, Font::Ui, 26, b"No channels yet");
-        centered(frame, Font::Ui, 38, b"EXIT to go back");
+        let (title, action): (&[u8], &[u8]) = if ui.favorite_index.is_some() {
+            (b"No favorites yet", b"SIDE 1 PINS A CHANNEL")
+        } else if ui.showing_recent() {
+            (b"No recent channels", b"TUNE A SAVED CHANNEL")
+        } else {
+            (b"No channels yet", b"M 9 TO SAVE A CHANNEL")
+        };
+        centered(frame, Font::Ui, 24, title);
+        centered(frame, Font::Tiny, 39, action);
+        centered(frame, Font::Tiny, 57, b"EXIT BACK");
         return;
     }
     let selected = ui
@@ -1158,9 +1148,13 @@ fn setting_row_in(
 ) {
     let y = TOP + index * ROW;
     let ink = row(frame, y, right, selected);
-    text(frame, Font::Ui, 4, y + 1, label, ink);
-    let value_x = right.min(124) - measure(Font::Ui, value);
-    text(frame, Font::Ui, value_x, y + 1, value, ink);
+    // Keep a gutter even for long channel names and build identifiers.
+    let edge = right - 5;
+    let compact = measure(Font::Ui, label) + 10 + measure(Font::Ui, value) > edge;
+    let font = if compact { Font::Tiny } else { Font::Ui };
+    let value_x = edge.saturating_sub(measure(font, value));
+    text(frame, Font::Ui, 5, y + 1, label, ink);
+    text(frame, font, value_x, y + if compact { 3 } else { 1 }, value, ink);
 }
 
 /// How M behaves on a settings row. Every settings page uses the same rule:
@@ -1759,20 +1753,6 @@ fn draw_scan(
     centered(frame, Font::Tiny, 58, hint);
 }
 
-fn elapsed(ms: u32) -> Line {
-    let seconds = ms / 1000;
-    let (value, unit) = if seconds < 60 {
-        (seconds, b's')
-    } else if seconds < 3600 {
-        (seconds / 60, b'm')
-    } else {
-        (seconds / 3600, b'h')
-    };
-    let mut line = decimal(value);
-    line.push(&[unit]);
-    line
-}
-
 fn decimal(mut value: u32) -> Line {
     let mut digits = [0; 5];
     let mut start = digits.len();
@@ -1787,109 +1767,6 @@ fn decimal(mut value: u32) -> Line {
     let mut line = Line::new();
     line.push(&digits[start..]);
     line
-}
-
-fn draw_heard(ui: &Ui, frame: &mut Framebuffer, channels: &(impl ChannelCatalog + ?Sized)) {
-    let d = &ui.discovery;
-    header(frame, b"Last heard");
-    right_aligned(
-        frame,
-        Font::Tiny,
-        100,
-        2,
-        super::discovery::FILTERS[d.filter],
-    );
-    if d.clearing {
-        centered(frame, Font::Ui, 24, b"Clear history?");
-        centered(frame, Font::Tiny, 44, b"M CLEAR    EXIT CANCEL");
-        return;
-    }
-    let count = d.visible().count();
-    if count == 0 && d.count > 0 {
-        centered(frame, Font::Ui, 24, b"No matches");
-        centered(frame, Font::Tiny, 44, b"* CHANGE FILTER");
-        return;
-    }
-    if d.count == 0 {
-        centered(frame, Font::Ui, 24, b"No activity yet");
-        centered(frame, Font::Tiny, 43, b"TRY A CHANNEL SCAN");
-        return;
-    }
-    let first = d.selected.saturating_sub(1).min(count.saturating_sub(3));
-    for (i, h) in d.visible().enumerate().skip(first).take(3) {
-        let y = 12 + (i - first) * 11;
-        let ink = row(frame, y, WIDTH, i == d.selected);
-        let mut name = short_frequency(h.freq);
-        if let Some(ch) = h.channel.and_then(|id| channels.by_id(id)) {
-            let (label, len) = title_case(ch.trimmed_name());
-            if len > 0 {
-                name = Line::new();
-                name.push(&label[..len]);
-            }
-        }
-        let age = if h.previous {
-            let mut label = Line::new();
-            label.push(b"Previous");
-            label
-        } else {
-            elapsed(ui.now.wrapping_sub(h.last))
-        };
-        let x = 124 - measure(Font::Ui, age.as_slice());
-        while name.len > 0 && measure(Font::Ui, name.as_slice()) + 10 > x {
-            name.len -= 1;
-        }
-        text(frame, Font::Ui, 4, y + 1, name.as_slice(), ink);
-        text(frame, Font::Ui, x, y + 1, age.as_slice(), ink);
-    }
-    let Some(h) = d.visible().nth(d.selected) else {
-        return;
-    };
-    let mut info = short_frequency(h.freq);
-    info.push(b"   ");
-    info.push(elapsed(h.last.wrapping_sub(h.start)).as_slice());
-    info.push(b"   ");
-    info.push(&[b'0' + h.peak, b'/', b'8']);
-    centered(frame, Font::Tiny, 47, info.as_slice());
-    centered(frame, Font::Tiny, 57, b"* FILTER   M LISTEN   0 CLEAR");
-}
-
-fn draw_spectrum(ui: &Ui, frame: &mut Framebuffer) {
-    let d = &ui.discovery;
-    let mut title = Line::new();
-    title.push(if d.frozen {
-        b"Hold "
-    } else if d.peaks {
-        b"Max "
-    } else {
-        b"Live "
-    });
-    title.push(super::discovery::LABELS[d.spacing]);
-    header(frame, title.as_slice());
-    let formatted = cw_format_frequency_v1(d.frequency(d.cursor));
-    right_aligned(frame, Font::Tiny, 100, 2, clean_frequency(&formatted.bytes));
-    for (i, &bars) in d.levels.iter().enumerate() {
-        let x = 2 + 4 * i;
-        let height = 1 + usize::from(bars) * 4;
-        frame.fill(x, 46 - height, 3, height, true);
-        if !d.frozen && i == d.probe {
-            frame.fill(x, 11, 3, 1, true);
-        }
-        if i == d.cursor {
-            for n in 0..3 {
-                frame.fill(x + 1 - n, 48 + n, 2 * n + 1, 1, true);
-            }
-        }
-    }
-    centered(
-        frame,
-        Font::Tiny,
-        57,
-        if d.frozen {
-            b"* LIVE   M TUNE   EXIT BACK"
-        } else {
-            b"1 STEP   2 MAX   * PEAK   M TUNE"
-        },
-    );
 }
 
 impl Ui {
@@ -1994,61 +1871,3 @@ impl Ui {
         }
     }
 }
-
-fn draw_instrument(ui: &Ui, frame: &mut Framebuffer, radio: RadioView<'_>) {
-    let d = &ui.instruments;
-    header(frame, super::app_name(ui.app_index));
-    let freq = if radio.active_b {
-        radio.vfo_b.unwrap_or(radio.vfo_a)
-    } else {
-        radio.vfo_a
-    };
-    right_aligned(
-        frame,
-        Font::Tiny,
-        100,
-        2,
-        short_frequency(freq.frequency_10hz).as_slice(),
-    );
-    if ui.app_index == 6 {
-        for (i, &bars) in d.history.iter().enumerate() {
-            // Zoom the top 96 RSSI units around the strongest reading.
-            let h = 1 + usize::from(bars.saturating_sub(d.peak.max(120) - 96).min(96)) / 4;
-            frame.fill(4 + i * 2, 39 - h, 1, h, true);
-        }
-        let mut line = Line::new();
-        line.push(b"RSSI ");
-        line.push(decimal(d.history[59].into()).as_slice());
-        line.push(b"   PEAK ");
-        line.push(decimal(d.peak.into()).as_slice());
-        centered(frame, Font::Tiny, 43, line.as_slice());
-    } else {
-        if d.len == 0 {
-            centered(
-                frame,
-                Font::Ui,
-                22,
-                if d.paused { b"Paused" } else { b"Listening..." },
-            );
-        }
-        for (i, line) in d.text[..d.len].chunks(20).enumerate() {
-            text(frame, Font::Ui, 3, 12 + 10 * i, line, true);
-        }
-        if ui.app_index == 7 {
-            let mut line = decimal(d.wpm as u32);
-            line.push(b" WPM   UP DOWN   700 HZ");
-            centered(frame, Font::Tiny, 46, line.as_slice());
-        }
-    }
-    centered(
-        frame,
-        Font::Tiny,
-        57,
-        if d.paused {
-            b"M LIVE    * RESET   EXIT BACK"
-        } else {
-            b"M HOLD    * RESET   EXIT BACK"
-        },
-    );
-}
-

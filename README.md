@@ -34,30 +34,29 @@ You can try the keypad, menus and display without a cable.
 | On the radio | Shortcut | What to try |
 | --- | --- | --- |
 | Channels | `✱` | Browse memories and switch between stations |
-| Spectrum | `M 5 01` | Freeze a sweep and tune to a peak |
-| Last heard | `M 5 03` | Revisit a recent detection |
+| Apps | `M 5` | Open your personal library or find the Lab prompt |
+| Channel bank | `M 6` | Preview a bank |
 
 [Keypad reference](docs/front-panel.md) · [Scanning guide](docs/scanning.md) · [Build an app](docs/apps.md)
 
 ## Experimental beta
 
 > [!WARNING]
-> **Software testing only.** A failed installation can leave a radio unusable.
+> **Hardware testing is limited.** A failed installation can leave a radio unusable.
 > Confirm the PY32F071 board and factory bootloader, verify backups and prepare a
 > matching recovery image before writing anything. Start with the
 > [hardware checklist](HARDWARE_SAFETY.md).
 
 [Download the beta](https://github.com/i12bp8/clearwave-firmware/releases)
 or [check compatibility](docs/lab.md). The default image is **receive-only**.
-Real reception, RF output, recovery and persistent writes still need hardware
-verification. Read the [transmit guide](docs/transmit.md) before considering
+Individual owners have tested reception. RF output and recovery still require independent verification. Read the [transmit guide](docs/transmit.md) before considering
 the optional build.
 
 ## Make it yours
 
 Start a script in [Radio Lab](https://i12bp8.github.io/clearwave-site/lab/#create)
-or explore [AIS RX and SSTV RX](https://github.com/i12bp8/clearwave-apps).
-The firmware supports up to 64 installed apps alongside its built-in tools.
+or see [the app SDK](https://github.com/i12bp8/clearwave-apps).
+Add [FM Radio](docs/install-apps.md) through Lab. The library starts empty and has room for up to 64 installed apps. Use **M 6** for channel banks.
 The SDK provides receive operations only. Native code has full device access.
 
 <details>
@@ -73,7 +72,7 @@ bash tools/build_native.sh
 ```
 
 Both images run in a virtual radio. The installable-app integration check also
-needs the Signal Meter fixture from clearwave-apps at `simulator/web/apps/signal-meter.cwa`. See [Contributing](CONTRIBUTING.md)
+needs the Signal Meter fixture from clearwave-apps at `target/app-candidates/signal-meter.cwa`. See [Contributing](CONTRIBUTING.md)
 for test expectations and [source notices](THIRD_PARTY_NOTICES.md) for attribution.
 
 </details>

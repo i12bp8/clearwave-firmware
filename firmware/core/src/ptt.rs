@@ -73,9 +73,67 @@ impl Default for Ptt {
     }
 }
 
+/// Keep the wired PTT contact and voice trigger out of cable sessions.
+/// A frame prefix starts the guard before the first reply. During TX any DMA
+/// activity stops transmission. Keep the guard for six seconds after activity.
+#[derive(Default)]
+pub struct TxInput {
+    last_byte: Option<u32>,
+    released: bool,
+    down_since: Option<u32>,
+}
+
+impl TxInput {
+    pub fn cable_busy(&mut self, now: u32, pending: bool) -> bool {
+        if pending {
+            self.last_byte = Some(now);
+        }
+        if self.last_byte.is_some_and(|t| now.wrapping_sub(t) >= 6000) {
+            self.last_byte = None;
+        }
+        self.last_byte.is_some()
+    }
+
+    pub fn release_required(&self) -> bool {
+        !self.released
+    }
+
+    /// Require a release after boot, wake or cable use. Debounce only
+    /// the start of a press so release can always unkey immediately.
+    pub fn physical(&mut self, now: u32, down: bool, blocked: bool) -> bool {
+        if blocked || !down {
+            self.released = !blocked;
+            self.down_since = None;
+            return false;
+        }
+        self.released && now.wrapping_sub(*self.down_since.get_or_insert(now)) >= 30
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Ptt, State::*};
+    #[test]
+    fn cable_activity_restarts_guard_across_clock_wrap_and_consumes_held_ptt() {
+        let mut input = super::TxInput::default();
+        assert!(!input.cable_busy(0, false));
+        assert!(!input.physical(0, true, false));
+        assert!(!input.physical(1, false, false));
+        assert!(!input.physical(2, true, false));
+        assert!(!input.physical(31, true, false));
+        assert!(input.cable_busy(u32::MAX - 3000, true));
+        assert!(!input.physical(u32::MAX - 3000, true, true));
+        assert!(input.cable_busy(1, false));
+        assert!(input.cable_busy(2, true));
+        assert!(input.cable_busy(6001, false));
+        assert!(!input.cable_busy(6002, false));
+        assert!(!input.physical(7100, true, false));
+        assert!(!input.physical(7101, false, false));
+        assert!(!input.physical(7102, true, false));
+        assert!(input.physical(7132, true, false));
+        assert!(!input.physical(7133, false, false));
+    }
+
     #[test]
     fn held_at_start_fault_and_station_change_require_release() {
         let mut p = Ptt::new();

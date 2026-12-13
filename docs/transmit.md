@@ -1,5 +1,13 @@
 # Transmitting with ClearWave
 
+**If cable use triggered transmission, keep that radio off and stop live backup attempts.** Use only a verified current backup from that exact unit. The cable can trigger the transmit contact before any data arrives.
+
+A press must last 30 ms before it can key the radio. A programming or viewer prefix cancels OnePush, disarms VOX and blocks PTT until six seconds after the last byte. Release PTT before a new press. Re-enable VOX on the radio if needed.
+
+The idle receiver ignores bytes that cannot start a supported request. During transmission any serial activity still stops TX. A backup frame still blocks PTT from its first byte. The home screen shows “Serial link active” during the guard or “Release PTT first” if a fresh press is required.
+
+On the main radio screen, green follows the receive audio gate and red indicates TX. The signal bars measure strength. A strong signal can still be muted by noise, interference or a tone mismatch.
+
 > [!WARNING]
 > **You are responsible for every transmission your radio makes.** Transmitting
 > without the right licence, outside the bands your licence allows, above the

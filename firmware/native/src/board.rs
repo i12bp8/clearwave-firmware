@@ -85,6 +85,12 @@ pub fn init() {
     adc_init();
 }
 
+/// Restart through the system reset request, as after the first-start setup.
+pub fn restart() -> ! {
+    write(SCB_AIRCR, 0x05FA_0004);
+    loop {}
+}
+
 pub fn backlight(on: bool) {
     set_brightness(if on { 10 } else { 0 });
 }
@@ -286,38 +292,4 @@ impl AudioTap {
         write(RCC_APBENR1, self.clocks);
         write(GPIOA + MODER, self.mode);
     }
-}
-
-/// Receiver AF tap on PA4. Restore the battery mux and DAC before returning.
-/// 48 MHz / 5000 = 9600 samples/sec. Poll for a bounded burst without IRQs.
-pub fn capture(ui: &mut clearwave_ui::Ui) -> bool {
-    let tap = AudioTap::open();
-    let mut samples = [0i16; 192];
-    let mut at = read(SYST_CVR);
-    let mut changed = false;
-    // Keep an AX.25 packet together. Yield even if noise mimics a preamble.
-    let packets = ui.receiving_packets();
-    'capture: for block in 0..18 {
-        for slot in &mut samples {
-            while at.wrapping_sub(read(SYST_CVR)) & 0x00ff_ffff < 5000 {}
-            at = at.wrapping_sub(5000);
-            let Some(raw) = tap.sample() else {
-                break 'capture;
-            };
-            *slot = raw as i16 - 2048;
-            if packets && ui.packet_sample(*slot) {
-                changed = true;
-                break 'capture;
-            }
-        }
-        if !packets {
-            changed = ui.audio_block(&samples);
-            break;
-        }
-        if !ui.packet_busy() || block % 3 == 2 && crate::keypad::scan().is_some() {
-            break;
-        }
-    }
-    tap.close();
-    changed
 }

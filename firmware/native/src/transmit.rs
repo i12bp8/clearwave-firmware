@@ -5,14 +5,14 @@
 //! Register sequence from Fusion v7.0.0 `RADIO_SetTxParametersEx` and
 //! `App/driver/bk4829.c`; the code is ClearWave's own.
 use crate::board::{clear, delay_ms};
-use crate::receive::{SPEAKER, sample, send};
+use crate::receive::{SPEAKER, SQUELCH_EVENTS, VOX_EVENTS, sample, send, take_events};
 use crate::regs::GPIOA;
 use clearwave_ui::repeater::Code;
 
 /// BK4829 GPIO outputs on register 0x33.
 const GPIO_BASE: u16 = 0x9000;
 const PA_ENABLE: u16 = 0x20;
-const RED_LED: u16 = 0x02;
+const RED_LED: u16 = 0x01; // Fusion BK4819_GPIO5_PIN1_RED, 0x40 >> 6
 
 fn lna(frequency_10hz: u32) -> u16 {
     if frequency_10hz < 28_000_000 {
@@ -143,29 +143,24 @@ pub fn dtmf(index: usize) {
 /// No writes to calibration, no uncalibrated fallback.
 pub fn vox(pair: Option<(u16, u16)>) {
     let value = sample(0x31) & !4;
-    send(0x3f, 0);
-    send(0x02, 0);
+    // Keep the receiver's squelch events enabled and collected.
+    send(0x3f, SQUELCH_EVENTS);
+    let _ = take_events(VOX_EVENTS);
     if let Some((on, off)) = pair {
         send(0x46, 0xa000 | on);
         send(0x79, 0x1800 | off);
         send(0x7a, 0x289a);
         send(0x31, value | 4);
-        send(0x3f, 0x30);
+        send(0x3f, SQUELCH_EVENTS | VOX_EVENTS);
     } else {
         send(0x31, value);
     }
 }
 
 pub fn voice_event() -> Option<bool> {
-    let status = sample(0x0c);
-    if status == 0xffff {
-        return Some(false);
-    }
-    if status & 1 == 0 {
-        return None;
-    }
-    send(0x02, 0);
-    match sample(0x02) & 0x30 {
+    // VOX lost (bit 4) is Fusion's "voice heard"; squelch events stay
+    // collected for the receiver.
+    match take_events(VOX_EVENTS) {
         0x10 => Some(true),
         0x20 | 0x30 => Some(false),
         _ => None,

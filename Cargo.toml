@@ -1,5 +1,5 @@
 [workspace]
-members = ["firmware/sdk", "firmware/apps", "firmware/core", "firmware/ui", "firmware/fusion", "firmware/native", "firmware/storage", "simulator"]
+members = ["firmware/core", "firmware/ui", "firmware/fusion", "firmware/native", "firmware/storage", "simulator"]
 resolver = "3"
 
 [profile.release]

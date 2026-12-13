@@ -38,7 +38,7 @@ impl Ui {
 
     /// Screens that only the physical keypad may operate.
     pub fn remote_blocked(&self) -> bool {
-        matches!(self.screen, Screen::Transmit | Screen::Cable)
+        matches!(self.screen, Screen::Transmit | Screen::Cable | Screen::Setup)
             || (self.screen == Screen::Install && !self.install_done())
     }
 

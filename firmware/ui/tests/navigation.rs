@@ -113,6 +113,8 @@ fn screenshots_match_the_reviewed_firmware_pixels() {
     use clearwave_ui::{HEIGHT, WIDTH};
 
     let expected: &[(&str, &[u8])] = &[
+        ("apps_empty", include_bytes!("snapshots/apps_empty.pbm")),
+        ("banks", include_bytes!("snapshots/banks.pbm")),
         ("radio", include_bytes!("snapshots/radio.pbm")),
         ("launcher", include_bytes!("snapshots/launcher.pbm")),
         ("channels", include_bytes!("snapshots/channels.pbm")),
@@ -403,27 +405,6 @@ fn settings_apply_and_cancel_and_scan_waits_for_quiet() {
 }
 
 #[test]
-fn apps_cannot_consume_exit_function_or_ptt() {
-    let mut ui = fixtures::view(&[
-        Key::Menu,
-        Key::Digit(5),
-        Key::Digit(0),
-        Key::Digit(8),
-        Key::Menu,
-    ]);
-    assert_eq!(ui.screen(), Screen::App);
-    assert_eq!(ui.press(Key::Ptt, CONTROLS, CHANNELS), None);
-    assert!(ui.tick(100));
-    ui.press(Key::Exit, CONTROLS, CHANNELS);
-    assert_eq!(ui.screen(), Screen::Apps);
-    assert!(!ui.tick(500));
-    ui.press(Key::Digit(1), CONTROLS, CHANNELS);
-    ui.press(Key::Digit(0), CONTROLS, CHANNELS);
-    ui.press(Key::Function, CONTROLS, CHANNELS);
-    assert_eq!(ui.screen(), Screen::Radio);
-}
-
-#[test]
 fn memory_number_is_one_based_and_sparse() {
     let mut ui = fixtures::view(&[Key::Star, Key::Digit(4), Key::Digit(3), Key::Menu]);
     assert_eq!(ui.screen(), Screen::Channels);
@@ -499,78 +480,6 @@ fn recent_channels_are_unique_bounded_and_do_not_replace_digit_backspace() {
     assert_eq!(
         ui.press(Key::Menu, CONTROLS, &channels),
         Some(RadioRequest::TuneChannel { id: 14 })
-    );
-}
-
-#[test]
-fn sweep_measures_each_bin_then_tunes_the_peak_or_restores() {
-    for center in [1_800_000, 14_552_500, 129_999_999, 130_000_000] {
-        let mut ui = Ui::new(DisplaySettings::default());
-        ui.set_center(center);
-        for key in [Key::Menu, Key::Digit(5), Key::Digit(0), Key::Digit(1)] {
-            assert_eq!(ui.press(key, CONTROLS, CHANNELS), None);
-        }
-        assert_eq!(ui.spectrum_probe(), Some(center));
-        let mut seen = Vec::new();
-        for n in 0..31 {
-            let f = ui.spectrum_probe().unwrap();
-            assert!((1_800_000..=130_000_000).contains(&f));
-            assert!(!seen.contains(&f));
-            seen.push(f);
-            ui.spectrum_sample(if n == 4 { 8 } else { 1 });
-        }
-        assert_eq!(ui.spectrum_probe(), Some(center));
-        ui.press(Key::Star, CONTROLS, CHANNELS);
-        assert!(ui.spectrum_probe().is_none());
-        assert_eq!(
-            ui.press(Key::Menu, CONTROLS, CHANNELS),
-            Some(RadioRequest::TuneFrequency {
-                frequency_10hz: seen[4]
-            })
-        );
-        assert_eq!(ui.screen(), Screen::Radio);
-    }
-}
-
-#[test]
-fn heard_merges_close_events_across_clock_wrap_and_ignores_browsing() {
-    let mut ui = Ui::new(DisplaySettings::default());
-    ui.tick(u32::MAX - 300);
-    ui.observe(14_552_500, Some(12), 5);
-    ui.tick(200);
-    ui.observe(14_552_500, Some(12), 6);
-    ui.tick(2000);
-    ui.observe(43_392_000, None, 4);
-    for key in [
-        Key::Menu,
-        Key::Digit(5),
-        Key::Digit(0),
-        Key::Digit(3),
-        Key::Up,
-    ] {
-        ui.press(key, CONTROLS, CHANNELS);
-    }
-    assert_eq!(ui.screen(), Screen::Heard);
-    ui.observe(14_625_000, Some(43), 8);
-    ui.press(Key::Down, CONTROLS, CHANNELS);
-    assert_eq!(
-        ui.press(Key::Menu, CONTROLS, CHANNELS),
-        Some(RadioRequest::TuneFrequency {
-            frequency_10hz: 43_392_000
-        })
-    );
-    for key in [
-        Key::Menu,
-        Key::Digit(5),
-        Key::Digit(0),
-        Key::Digit(3),
-        Key::Down,
-    ] {
-        ui.press(key, CONTROLS, CHANNELS);
-    }
-    assert_eq!(
-        ui.press(Key::Menu, CONTROLS, CHANNELS),
-        Some(RadioRequest::TuneChannel { id: 12 })
     );
 }
 
@@ -866,42 +775,6 @@ fn battery_modes_cancel_and_apply_without_retuning_or_changing_the_station() {
 }
 
 #[test]
-fn minimized_tools_tick_across_wrap_without_repainting_home_until_completion() {
-    let mut ui = Ui::new(DisplaySettings::default());
-    ui.tick(u32::MAX - 499);
-    for k in [
-        Key::Menu,
-        Key::Digit(5),
-        Key::Digit(0),
-        Key::Digit(9),
-        Key::Digit(1),
-        Key::Menu,
-        Key::Function,
-        Key::Menu,
-        Key::Digit(5),
-        Key::Digit(0),
-        Key::Digit(8),
-        Key::Menu,
-        Key::Function,
-    ] {
-        assert_eq!(ui.press(k, CONTROLS, CHANNELS), None);
-    }
-    assert_eq!(ui.screen(), Screen::Radio);
-    assert!(!ui.tick(499));
-    assert!(ui.tick(500));
-    assert!(ui.alert().is_some());
-    assert!(!ui.tick(800));
-    ui.press(Key::Exit, CONTROLS, CHANNELS);
-    assert!(ui.alert().is_none());
-    for k in [Key::Menu, Key::Digit(5), Key::Digit(0), Key::Digit(8)] {
-        ui.press(k, CONTROLS, CHANNELS);
-    }
-    assert!(ui.tick(900), "stopwatch should still be running");
-    ui.press(Key::Exit, CONTROLS, CHANNELS);
-    assert!(!ui.tick(2000));
-}
-
-#[test]
 fn transmit_settings_start_receive_only_and_edit_like_other_screens() {
     use clearwave_ui::bandplan::Region;
     use clearwave_ui::txpower::Level;
@@ -997,91 +870,18 @@ fn settings_links_open_every_page_and_exit_returns_to_settings() {
 }
 
 #[test]
-fn app_groups_share_numeric_shortcuts_and_require_local_cable_confirmation() {
-    let mut ui = fixtures::view(&[Key::Menu, Key::Digit(5), Key::Menu]);
-    assert_eq!(ui.screen(), Screen::Spectrum);
-    for k in [Key::Exit, Key::Star, Key::Menu] {
-        ui.press(k, CONTROLS, CHANNELS);
+fn installed_library_handles_empty_sparse_full_and_removed_apps() {
+    let mut ui = fixtures::view(&[Key::Menu, Key::Digit(5)]);
+    for key in [Key::Up, Key::Down, Key::Star, Key::Scan, Key::Digit(0), Key::Digit(1), Key::Menu] {
+        assert_eq!(ui.press(key, CONTROLS, CHANNELS), None);
+        assert_eq!(ui.screen(), Screen::Apps);
     }
-    assert_eq!(ui.screen(), Screen::Instrument);
-    assert!(ui.listening_app());
-    for k in [Key::Exit, Key::Digit(1), Key::Digit(1)] {
-        ui.press(k, CONTROLS, CHANNELS);
-    }
-    assert_eq!(ui.screen(), Screen::Cable);
-    assert!(!ui.cable_open());
-    ui.press(Key::Menu, CONTROLS, CHANNELS);
-    assert!(ui.cable_open());
-    ui.tick(60_000);
-    assert!(!ui.cable_open());
-    ui.press(Key::Exit, CONTROLS, CHANNELS);
-    ui.press(Key::Digit(0), CONTROLS, CHANNELS);
-    ui.press(Key::Digit(3), CONTROLS, CHANNELS);
-    assert_eq!(ui.screen(), Screen::Heard);
-}
-
-#[test]
-fn activity_filters_cannot_recall_an_invisible_station() {
-    let mut ui = fixtures::view(&[]);
-    ui.observe(14_552_500, Some(12), 6);
-    ui.observe(43_392_000, None, 2);
-    for key in [
-        Key::Menu,
-        Key::Digit(5),
-        Key::Digit(0),
-        Key::Digit(3),
-        Key::Star,
-    ] {
-        ui.press(key, CONTROLS, CHANNELS);
-    }
-    assert_eq!(
-        ui.press(Key::Menu, CONTROLS, CHANNELS),
-        Some(RadioRequest::TuneChannel { id: 12 })
-    );
-    for key in [
-        Key::Menu,
-        Key::Digit(5),
-        Key::Digit(0),
-        Key::Digit(3),
-        Key::Star,
-        Key::Star,
-    ] {
-        ui.press(key, CONTROLS, CHANNELS);
-    }
-    assert_eq!(
-        ui.press(Key::Menu, CONTROLS, CHANNELS),
-        Some(RadioRequest::TuneFrequency {
-            frequency_10hz: 43_392_000
-        })
-    );
-}
-
-#[test]
-fn app_codes_match_browsing_across_groups_and_wait_for_both_digits() {
-    for code in 1..=11 {
-        let mut direct = fixtures::view(&[Key::Menu, Key::Digit(5), Key::Star]);
-        for digit in [0, 0, 9, 9, 1] {
-            direct.press(Key::Digit(digit), CONTROLS, CHANNELS);
-            assert_eq!(direct.screen(), Screen::Apps);
-        }
-        direct.press(Key::Exit, CONTROLS, CHANNELS);
-        direct.press(Key::Digit(code / 10), CONTROLS, CHANNELS);
-        direct.tick(5000);
-        assert_eq!(direct.screen(), Screen::Apps);
-        let mut arrows = fixtures::view(&[Key::Menu, Key::Digit(5)]);
-        for _ in 1..code {
-            arrows.press(Key::Down, CONTROLS, CHANNELS);
-        }
-        assert_eq!(
-            direct.press(Key::Digit(code % 10), CONTROLS, CHANNELS),
-            arrows.press(Key::Menu, CONTROLS, CHANNELS)
-        );
-        assert_ne!(direct.screen(), Screen::Apps);
-        assert_eq!(direct.screen(), arrows.screen());
-        let mut a = Framebuffer::new();
-        let mut b = Framebuffer::new();
-        direct.render(&mut a, fixtures::RADIO, CHANNELS);
-        arrows.render(&mut b, fixtures::RADIO, CHANNELS);
-        assert_eq!(a.pages(), b.pages());
-    }
+    ui.refresh_installed(|slots| { slots[0] = 45; (1, 64) });
+    assert_eq!(ui.press(Key::Menu, CONTROLS, CHANNELS), Some(RadioRequest::LaunchApp(45)));
+    ui.refresh_installed(|slots| { for (i,s) in slots.iter_mut().enumerate() { *s=i as u8; } (64, 64) });
+    ui.press(Key::Digit(6), CONTROLS, CHANNELS);
+    assert_eq!(ui.press(Key::Digit(4), CONTROLS, CHANNELS), Some(RadioRequest::LaunchApp(63)));
+    ui.refresh_installed(|_| (0, 64));
+    ui.load_app_labels(|_| panic!("stale slot"));
+    assert_eq!(ui.press(Key::Menu, CONTROLS, CHANNELS), None);
 }

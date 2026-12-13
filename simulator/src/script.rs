@@ -9,6 +9,7 @@ struct Preview {
     frame: Framebuffer,
     frequency: u32,
     signal: u32,
+    event: [u8; 26],
     speaker: bool,
 }
 
@@ -24,8 +25,27 @@ impl Device for Preview {
     fn text(&mut self, x: u8, y: u8, s: &[u8]) {
         draw_text(&mut self.frame, x.into(), y.into(), 1, s, true);
     }
-    fn bar(&mut self, x: u8, y: u8, width: u8) {
-        fill_rect(&mut self.frame, x.into(), y.into(), width.into(), 4, true);
+    fn tiny(&mut self, x: u8, y: u8, text: &[u8]) {
+        draw_text(&mut self.frame, x.into(), y.into(), 0, text, true);
+    }
+    fn rect(&mut self, x: u8, y: u8, w: u8, h: u8) {
+        fill_rect(
+            &mut self.frame,
+            x.into(),
+            y.into(),
+            w.into(),
+            h.into(),
+            true,
+        );
+    }
+    fn simulate(&mut self, op: u8, text: &[u8]) -> bool {
+        if self.event[0] != 0 {
+            return false;
+        }
+        self.event[0] = op;
+        self.event[1] = text.len() as u8;
+        self.event[2..2 + text.len()].copy_from_slice(text);
+        true
     }
     fn tune(&mut self, f: u32) -> bool {
         self.frequency = f;
@@ -47,6 +67,7 @@ static mut PREVIEW: Preview = Preview {
     frame: Framebuffer::new(),
     frequency: 0,
     signal: 0,
+    event: [0; 26],
     speaker: false,
 };
 static mut VM: Machine = Machine::new(0);
@@ -68,6 +89,7 @@ pub extern "C" fn script_run(key: u8, strength: u32) -> u32 {
     // SAFETY: no callbacks or concurrent access while the frame runs.
     unsafe {
         let p = &mut *core::ptr::addr_of_mut!(PREVIEW);
+        p.event.fill(0);
         p.signal = strength;
         (&mut *core::ptr::addr_of_mut!(VM)).run(p, key)
     }
@@ -81,4 +103,11 @@ pub extern "C" fn script_frame() -> *const u8 {
 pub extern "C" fn script_radio() -> u32 {
     // SAFETY: read only between runs.
     unsafe { PREVIEW.frequency | (u32::from(PREVIEW.speaker) << 31) }
+}
+
+/// Last local peer event, read between frames. Never connected to serial.
+#[unsafe(no_mangle)]
+pub extern "C" fn script_event() -> *const u8 {
+    // SAFETY: single-threaded as above.
+    unsafe { (&*core::ptr::addr_of!(PREVIEW)).event.as_ptr() }
 }

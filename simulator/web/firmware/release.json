@@ -1,21 +1,21 @@
 {
   "name": "ClearWave",
-  "version": "0.1.0-beta.7",
-  "notes": "Experimental beta for UV-K5(8) V3. Verifies flash writes during app installs. Tested in emulation only. Back up your radio and verify recovery first.",
+  "version": "0.1.0-beta.11",
+  "notes": "ClearWave for the Quansheng UV-K5(8) V3. Tune, save channels and scan with the base firmware. Add FM Radio from Lab. Receive only is the default. Check board compatibility, backups and recovery before installing.",
   "build": "Receive only",
   "file": "clearwave-native.bin",
-  "size": 105848,
-  "sha256": "2b0ddb25c6b7d03c00f49275577a4ec2607c2b8850ef017ce32fddd85bb167eb",
-  "pages": 414,
-  "padding": 136,
-  "last_address": "0x0801C5FF",
+  "size": 89500,
+  "sha256": "a2809e2f412f58a292c917c606c8ed3d32463f2bcf67a6de94c24c27546af450",
+  "pages": 350,
+  "padding": 100,
+  "last_address": "0x080185FF",
   "transmit": {
     "build": "Transmit",
     "file": "clearwave-native-tx.bin",
-    "size": 119828,
-    "sha256": "04b8e3827ebfbfa8a453d5dee196fd787c5756b2948005edf658c6578cd28011",
-    "pages": 469,
-    "padding": 236,
-    "last_address": "0x0801FCFF"
+    "size": 96456,
+    "sha256": "5b8ca84aa5c21707ddb47df8c2683bb5ae69fafa85a5f1dd2f733325ee37511d",
+    "pages": 377,
+    "padding": 56,
+    "last_address": "0x0801A0FF"
   }
 }

@@ -11,7 +11,7 @@
 //! intent is cleared. [`recover`] finishes an interrupted rewrite at startup.
 //! Only the active bank's channel, name and attribute sectors can be targets.
 
-use super::{ATTRIBUTES, FlashRead, MR_CHANNELS, NAMES, Storage, crc32};
+use super::{ATTRIBUTES, FlashRead, Layout, MR_CHANNELS, NAMES, Storage, crc32};
 use clearwave_ui::repeater::{Code, Repeater, Shift, TxOptions};
 use clearwave_ui::tones::{CTCSS, DCS};
 
@@ -182,7 +182,7 @@ pub enum Recovery {
 }
 
 /// Call at startup with the active bank's base, before reading channels.
-pub fn recover(f: &mut impl FlashWrite, bank_base: u32) -> Recovery {
+pub fn recover(f: &mut impl FlashWrite, bank_base: u32, layout: Layout) -> Recovery {
     let mut r = [0u8; 16];
     if !f.read(STAGE_INTENT, &mut r) {
         return Recovery::Failed;
@@ -205,7 +205,7 @@ pub fn recover(f: &mut impl FlashWrite, bank_base: u32) -> Recovery {
     // A torn intent means the target was not yet touched.
     if &r[..4] != MAGIC
         || word(12) != crc32(&r[..12])
-        || !(editable(bank_base, target) || app_header_sector(target))
+        || !(layout.editable(bank_base, target) || app_header_sector(target))
     {
         return discard(f);
     }
@@ -298,7 +298,7 @@ impl<F: FlashWrite> Storage<F> {
     /// Finish any interrupted edit, then re-read the channel index.
     pub fn recover(&mut self) -> Recovery {
         let base = self.base;
-        let result = recover(self.flash.get_mut(), base);
+        let result = recover(self.flash.get_mut(), base, self.layout);
         if matches!(result, Recovery::Finished(_)) {
             self.reindex();
         }
@@ -320,7 +320,8 @@ impl<F: FlashWrite> Storage<F> {
     /// save and first on a delete, so an interrupted edit leaves the channel
     /// either complete or absent.
     pub fn edit(&mut self, channel: u16, edit: ChannelEdit<'_>) -> bool {
-        if channel >= MR_CHANNELS {
+        // Stock storage is read only: the first-start setup converts it.
+        if channel >= MR_CHANNELS || self.layout == Layout::Stock {
             return false;
         }
         let id = u32::from(channel);
@@ -364,7 +365,12 @@ impl<F: FlashWrite> Storage<F> {
     /// change instead of acknowledging a setting we did not save.
     pub fn import_block(&mut self, offset: u16, bytes: &[u8]) -> bool {
         let start = usize::from(offset);
-        if !start.is_multiple_of(128) || start >= 0xa178 || bytes.len() != 128.min(0xa178 - start) {
+        // Cable import speaks Fusion's map; stock storage is read only.
+        if self.layout == Layout::Stock
+            || !start.is_multiple_of(128)
+            || start >= 0xa178
+            || bytes.len() != 128.min(0xa178 - start)
+        {
             return false;
         }
         let mut old = [0; 128];
@@ -402,7 +408,7 @@ impl<F: FlashWrite> Storage<F> {
     fn patch(&mut self, offset: u32, bytes: &[u8]) -> bool {
         let address = self.base + offset;
         let sector = address & !(SECTOR as u32 - 1);
-        if !editable(self.base, sector) {
+        if !self.layout.editable(self.base, sector) {
             return false;
         }
         let flash = self.flash.get_mut();
@@ -413,16 +419,6 @@ impl<F: FlashWrite> Storage<F> {
             return true;
         }
         commit_patch(flash, sector, (address - sector) as usize, bytes)
-    }
-
-    fn reindex(&mut self) {
-        if let Ok(next) = Storage::index(self.flash.get_mut(), self.bank, self.source) {
-            self.valid = next.valid;
-            self.groups = next.groups;
-            self.mix = next.mix;
-            self.scan = next.scan;
-            self.count = next.count;
-        }
     }
 }
 

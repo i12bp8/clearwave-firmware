@@ -173,7 +173,6 @@ impl Simulator {
             17 => Key::LowerSide,
             _ => return false,
         };
-        self.ui.set_center(self.radio.vfo_a.frequency_10hz);
         self.ui.follow_channel(
             self.catalog
                 .rows()
@@ -204,7 +203,6 @@ impl Simulator {
                     self.ui.watch_ranks(),
                     self.ui.display_settings().dual_watch_layout,
                 )
-            || self.ui.screen() == clearwave_ui::Screen::Spectrum
         {
             self.watch_side = 0;
         }
@@ -239,32 +237,6 @@ impl Simulator {
         dirty |= old != state;
         if matches!(state, clearwave_ui::ptt::State::Active(_)) {
             return dirty;
-        }
-        if self.ui.screen() == clearwave_ui::Screen::Instrument {
-            return self
-                .ui
-                .fox_sample(90 + u16::from(self.radio.vfo_a.signal_segments) * 12)
-                || dirty;
-        }
-        if self.ui.screen() == clearwave_ui::Screen::Fm {
-            if let Some(station) = self.ui.fm_probe() {
-                self.ui
-                    .fm_sample(matches!(station, 882 | 946 | 1015 | 1060));
-                return true;
-            }
-            return dirty;
-        }
-        if self.ui.screen() == clearwave_ui::Screen::Spectrum && self.ui.spectrum_probe().is_none()
-        {
-            return dirty;
-        }
-        if let Some(freq) = self.ui.spectrum_probe() {
-            self.ui.spectrum_sample(if freq == 14_552_500 {
-                self.radio.vfo_a.signal_segments
-            } else {
-                0
-            });
-            return true;
         }
         // The signal slider sets the strength of the simulated station.
         if !self.ui.scanning()
@@ -328,7 +300,6 @@ impl Simulator {
             // The simulator has no FM receiver; the screen still works.
             // The simulator has no flash slots: installed apps run on a radio.
             Some(RadioRequest::InstallApp(_) | RadioRequest::LaunchApp(_)) => {}
-            Some(RadioRequest::FmRadio(_)) => {}
             Some(RadioRequest::SelectBank(bank)) => {
                 self.catalog = SampleChannels(bank);
                 radio.vfo_a.name = b"";
@@ -430,7 +401,7 @@ impl Simulator {
             return;
         }
         let mut view = self.radio;
-        let open = self.audio_open() && self.ui.screen() != clearwave_ui::Screen::Spectrum;
+        let open = self.audio_open();
         view.vfo_a.receiving = open && self.watch_side == 0;
         if let Some(b) = &mut view.vfo_b {
             b.receiving = open && self.watch_side == 1;
@@ -592,16 +563,12 @@ mod wasm {
             Transmit => 104,
             Sound => 105,
             Edit => 106,
-            Fm => 107,
             Install => 109,
-            Instrument => 125,
             Cable => 135,
             About => 108,
             Range => 7,
             Scanning => 8,
-            App => 9,
-            Spectrum => 45,
-            Heard => 55,
+            Setup => 137,
         }) + if ui.editing_value() {
             10
         } else if ui.entering_digits() {
@@ -792,7 +759,7 @@ fn four_distinct_watch_sources_wrap_and_skip_empty_pins() {
 #[test]
 fn bank_preview_keeps_tuning_and_applies_only_on_confirmation() {
     let mut sim = Simulator::new();
-    for k in [14, 16, 11, 10, 6, 5, 10] {
+    for k in [14, 16, 11, 10, 3, 12, 12, 10, 5, 10] {
         sim.key(k);
     }
     assert_eq!(sim.ui.screen(), clearwave_ui::Screen::Banks);
@@ -801,7 +768,7 @@ fn bank_preview_keeps_tuning_and_applies_only_on_confirmation() {
         sim.key(k);
     }
     assert_eq!(sim.catalog.active_bank(), 0);
-    for k in [10, 6, 2, 10] {
+    for k in [10, 3, 12, 12, 10, 2, 10] {
         sim.key(k);
     }
     assert_eq!(sim.catalog.active_bank(), 1);

@@ -28,8 +28,8 @@ jobs:
           cargo test --locked --offline --workspace --exclude clearwave-native
           python3 -m unittest discover -s tests
           bash app-fixtures/tools/build_apps.sh
-          mkdir -p simulator/web/apps
-          cp app-fixtures/simulator/web/apps/signal-meter.cwa simulator/web/apps/
+          mkdir -p target/app-candidates
+          cp app-fixtures/simulator/web/apps/signal-meter.cwa target/app-candidates/
           bash tools/build_native.sh
       - name: Compare release assets with the reviewed manifest
         if: startsWith(github.ref, 'refs/tags/v')

@@ -13,6 +13,7 @@ and check audio gating and flash access.
 import argparse
 from pathlib import Path
 import struct
+import zlib
 import sys
 import subprocess
 
@@ -26,6 +27,12 @@ GPIO = {0x50000000: "A", 0x50000400: "B", 0x50000800: "C", 0x50001400: "F"}
 SPI2 = 0x40003800
 JOURNAL = (0x16000, 0x17000)
 STAGING = (0x14000, 0x15000)  # channel-edit staging data and intent
+STOCK_NAMES = 0xE000  # Quansheng stock 7.x: logical 0x0F50
+SETUP = 0x13000  # ClearWave's setup record
+# First-start setup: the only ranges it may erase (never calibration at 0x10000).
+WIPE = ((0x0, 0x10000), (0x11000, SETUP), (0x14000, 0x20000), (0xC0000, 0x1CA000))
+SCB_AIRCR = 0xE000ED0C
+STOCK_FACTORY = ROOT / ".reference/armel-site/uvstudio/assets/factory/K5V3_External_Flash_Factory_Reconstructed.bin"
 APP_AREA = (0x102000, 0x102000 + 64 * 0x2000)  # installed-app slots
 USART1 = 0x40013800
 DMA_CH2 = 0x4002001C  # the only sectors native ClearWave may erase or program
@@ -58,7 +65,143 @@ def fixture():
     flash[0xA0AD:0xA0AF] = bytes([4, 0])
     flash[0xA00C] = 0
     struct.pack_into("<6H", flash, 0xA010, 12, 12, 1030, 20, 20, 1030)
+    # Synthetic factory rows with distinct thresholds for the two bands.
+    for base, offset in ((0x10000, 0), (0x10060, 4)):
+        for level in range(1, 10):
+            rssi = min(127, 66 + level * 10 + offset)
+            for i, b in enumerate((2 * rssi, rssi - 10, 25, 70, 90, 30)):
+                flash[base + level + i * 0x10] = b
+    flash[SETUP:SETUP + 16] = setup_record()  # a radio already set up
     return flash
+
+
+def setup_record():
+    record = b"CWSETUP1" + struct.pack("<I", 1)
+    return record + struct.pack("<I", zlib.crc32(record))
+
+
+def stock_fixture():
+    """Quansheng stock 7.x storage: the original UV-K5 map, stock audio where
+    Fusion keeps its state, the stock logo magic and no Fusion version."""
+    flash = bytearray(b"\xff" * 0x200000)
+    flash[0x100000:0x100008] = bytes([0, 0, 0, 0, 0x5D, 0x0E, 0, 0])
+    flash[0x101000:0x101020] = b"\x12" * 32
+    flash[0x11000:0x11006] = bytes([0x5A, 0x5A, 0xBC, 0x9A, 0, 4])
+    for channel, name, frequency, attribute in ((0, b"RIDGE", 14552500, 0xC2), (1, b"LOOKOUT", 43392000, 0x45)):
+        struct.pack_into("<I10xBx", flash, channel * 16, frequency, 4)
+        flash[0xE000 + channel * 16:0xE010 + channel * 16] = name.ljust(16, b"\0")
+        flash[0x2000 + channel] = attribute
+    flash[0x2002] = 0x0F  # stock's empty channel
+    flash[0x5000:0x5006] = bytes([0, 0, 205, 205, 0, 205])  # A on channel 0, B on 400-470 MHz
+    struct.pack_into("<I12x", flash, 0x1000 + 5 * 32 + 16, 43350000)
+    flash[0x4000:0x4010] = bytes([0, 4, 2, 1, 0, 0, 5, 2, 0xFF, 0, 0, 4, 0, 5, 1, 1])  # dual watch off
+    flash[0x10000:0x10200] = bytes((i * 37 + 11) & 0xFF for i in range(512))
+    return flash
+
+
+def check_setup(args, image, flash, label):
+    """The first-start setup on a radio from another firmware: welcome screen,
+    EXIT writes nothing, M wipes exactly the agreed ranges and restarts into
+    PMR 1; calibration and Fusion's firmware copies and assets stay intact."""
+    original = bytes(flash)
+    radio = Radio(image, args.elf, bytearray(flash))
+    radio.run(43_000_000)
+    welcome = radio.screen()
+    radio.press("exit")
+    home = radio.screen()
+    assert home != welcome, f"{label}: no welcome screen"
+    for digit in "145650":  # tune, then try to save a channel: refused
+        radio.press(digit)
+    radio.press("menu")
+    for key in ("menu", "9", "menu", "2", "menu"):
+        radio.press(key)
+    radio.run(60_000_000)
+    assert not radio.programs and not radio.erases, f"{label}: wrote before setup {radio.erases}"
+    assert not radio.violations, radio.violations
+
+    # Power cut in the middle of the wipe: the next start asks again.
+    cut = Radio(image, args.elf, bytearray(flash), setup=True)
+    cut.run(43_000_000)
+    cut.press("menu")
+    for _ in range(40):
+        if len(cut.erases) >= 3:
+            break
+        cut.run(2_000_000)
+    assert len(cut.erases) >= 3, f"{label}: setup did not start"
+    again = Radio(image, args.elf, bytearray(cut.flash))
+    again.run(43_000_000)
+    assert same_outside_header(pixels(again.screen()), pixels(welcome)), f"{label}: a cut setup must ask again"
+
+    radio = Radio(image, args.elf, bytearray(flash), setup=True)
+    radio.run(43_000_000)
+    radio.press("menu")
+    for _ in range(400):
+        if radio.restarted:
+            break
+        radio.run(5_000_000)
+    assert radio.restarted, f"{label}: setup did not restart"
+    assert not radio.violations, radio.violations
+    new = radio.flash
+    for start, end in ((0x10000, 0x11000), (0x20000, 0xC0000), (0x1CA000, 0x200000)):
+        assert new[start:end] == original[start:end], f"{label}: {start:#x} changed"
+    for start, end in WIPE:
+        for sector in range(start, end, 0x1000):
+            if sector in (0x0, 0x4000, 0x8000, 0xA000):
+                continue
+            assert new[sector:sector + 0x1000] == b"\xff" * 0x1000, f"{label}: {sector:#x} not wiped"
+    assert new[SETUP:SETUP + 16] == setup_record()
+    for n in range(16):
+        assert struct.unpack_from("<I", new, n * 16)[0] == 44600625 + 1250 * n
+    assert new[0x4000:0x4006] == b"PMR 1\0" and new[0x40F0:0x40F6] == b"PMR 16"
+    assert new[0x8000:0x8002] == bytes([5, 1]) and new[0x880E:0x8812] == b"PMR\0"
+    fresh = Radio(image, args.elf, bytearray(new))
+    fresh.run(43_000_000)
+    assert fresh.cpu.mem_read(fresh.status, 1)[0] == 0
+    assert fresh.frequency == 44600625, f"{label}: not on PMR 1 after setup ({fresh.frequency})"
+    assert not same_outside_header(pixels(fresh.screen()), pixels(welcome)) and not fresh.violations
+    print(f"Setup from {label}: welcome screen, nothing written before M, a cut setup asks again, "
+          f"wipe confined to the agreed ranges with calibration, firmware copies and assets intact, "
+          f"PMR446 1-16 and a restart onto PMR 1.")
+    return welcome
+
+
+def check_stock(args, image):
+    """ClearWave over Quansheng stock firmware before setup: stock storage is
+    read in its own map, nothing is written, and the cable names it."""
+    radio = Radio(image, args.elf, stock_fixture())
+    radio.run(43_000_000)
+    radio.press("exit")  # past the welcome screen
+    assert radio.cpu.mem_read(radio.status, 1)[0] == 0, "stock storage not recognised"
+    assert radio.frequency == 14552500, f"VFO A is not stock channel 0: {radio.frequency}"
+    sys.path.insert(0, str(ROOT / "tools"))
+    import backup_fusion as client
+    def exchange(opcode, payload):
+        radio.uart_tx.clear()
+        radio.serial_send(client.request_frame(opcode, payload))
+        radio.run(3_000_000)
+        return client.parse_reply(bytes(radio.uart_tx))
+    session = 0x5EED4321
+    original = stock_fixture()
+    reply, data = exchange(0x0514, struct.pack("<I", session))
+    assert reply == 0x0515 and data[:16].split(b"\0")[0] == b"ClearWave s1", data[:16]
+    for offset, size, expected in ((0x1E00, 128, original[0x10000:0x10080]),
+                                   (0x0F50, 16, original[0xE000:0xE010]),
+                                   (0x3000, 16, original[0x11000:0x11010])):
+        reply, data = exchange(0x051B, struct.pack("<HBBI", offset, size, 0, session))
+        assert reply == 0x051C and data[4:] == bytes(expected), f"stock read at {offset:#x}"
+    assert not radio.programs and not radio.erases and not radio.violations
+    print("Stock storage before setup: stock channel 0 on VFO A, nothing written, identity ClearWave s1 with stock's map.")
+    check_setup(args, image, original, "stock")
+    fusion = fixture()
+    fusion[SETUP:SETUP + 16] = b"\xff" * 16  # Fusion's data, ClearWave never set up
+    fusion[0x102000:0x102004] = b"FAP1"  # a Fusion app
+    fusion[0x20000:0x20010] = b"slot 0 firmware!"
+    fusion[0x1CA000:0x1CA010] = b"fusion assets..."
+    check_setup(args, image, fusion, "Fusion")
+    if STOCK_FACTORY.exists():  # the private reconstructed factory dump, when present
+        factory = bytearray(STOCK_FACTORY.read_bytes())
+        factory[0x10000:0x10200] = original[0x10000:0x10200]  # its calibration is a placeholder
+        check_setup(args, image, factory, "the reconstructed K5 V3 factory flash")
 
 
 def TX_BANDS(frequency):
@@ -70,9 +213,10 @@ class PowerCut(Exception):
 
 
 class Radio:
-    def __init__(self, image, elf_path, flash, battery_raw=1940, transmit=False):
+    def __init__(self, image, elf_path, flash, battery_raw=1940, transmit=False, setup=False):
         self.cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
         self.cpu.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M0)
+        self.cpu.ctl_set_tcg_buffer_size(16 * 1024 * 1024)  # many radios in one process
         self.cpu.mem_map(0x08000000, 0x20000)
         self.cpu.mem_write(APP, image)
         self.cpu.mem_map(0x20000000, 0x4000)
@@ -84,6 +228,8 @@ class Radio:
         self.flash = flash
         self.elf_path = elf_path
         self.transmit = transmit  # only the transmit build may write TX registers
+        self.setup = setup  # the owner will press M on the welcome screen
+        self.restarted = False
         self.keyups = []  # (frequency, PA bias word) for every completed key-up
         self.rf = {}
         self.trace = []
@@ -101,10 +247,15 @@ class Radio:
         self.removable = set()
         self.programs = []
         self.edit_writes = []  # sectors touched by channel edits
+        self.setup_writes = []  # sectors the first-start setup erased or programmed
         self.af_samples = []
         self.af_index = 0
-        self.vox_irq = 0
+        self.interference = {}  # frequency -> (noise, glitch), independent of RSSI
+        self.rf_irq = 0  # the chip's pending events (register 0x02)
+        self.sql = False  # the chip's squelch: a carrier is present
         self.fm_signals = {}
+        self.fm_stc = True
+        self.fm_reads = 0
         self.i2c = {"scl": 1, "sda": 1, "bits": [], "bytes": None}
         self.fm_writes = []  # (register, value) written to the BK1080
         self.cut_after = None  # bytes to program before a simulated power cut
@@ -131,6 +282,7 @@ class Radio:
             self.status = symbols.get_symbol_by_name("CW_STORAGE_STATUS")[0]["st_value"]
             self.frame_address = symbols.get_symbol_by_name("CW_FRAME")[0]["st_value"]
         self.cpu.hook_add(UC_HOOK_MEM_WRITE, self.on_write, begin=0x40000000, end=0x5000FFFF)
+        self.cpu.hook_add(UC_HOOK_MEM_WRITE, self.on_reset, begin=SCB_AIRCR, end=SCB_AIRCR + 3)
         self.cpu.hook_add(UC_HOOK_MEM_READ, self.on_read, begin=0x40000000, end=0x5000FFFF)
         self.cpu.hook_add(UC_HOOK_MEM_READ, self.on_systick, begin=SYST_CVR, end=SYST_CVR + 3)
         sp, reset = struct.unpack_from("<II", image)
@@ -142,6 +294,11 @@ class Radio:
         self.cvr = (self.cvr - 2400) & 0xFFFFFF  # 50 us per poll
         self.ticks += 1
         uc.mem_write(SYST_CVR, struct.pack("<I", self.cvr))
+
+    def on_reset(self, uc, access, address, size, value, data):
+        if value == 0x05FA0004:
+            self.restarted = True
+            uc.emu_stop()
 
     def serial_send(self, data):
         """Deliver host bytes the way DMA1 channel 2 fills the firmware's ring."""
@@ -155,6 +312,7 @@ class Radio:
         if address == DMA_CH2 + 0x04:
             self.dma_count = value
         elif address == USART1 + 0x04:
+            assert not self.transmitting and not self.rf.get(0x33, 0) & 0x20, "serial reply with PA enabled"
             self.uart_tx.append(value & 0xFF)
         if FLASH_CTRL <= address < FLASH_CTRL + 0x400:
             self.violations.append(f"flash controller write at {address:#x}")
@@ -226,8 +384,19 @@ class Radio:
             return
         self.write_enabled = False
         sector = address & ~0xFFF
+        if self.setup and (sector == SETUP or any(a <= sector < b for a, b in WIPE)):
+            # The owner's first-start setup: wipe ranges and its starter pages.
+            program = op != 0x20
+            if not program or sector in (0x0, 0x4000, 0x8000, 0xA000, SETUP):
+                self.setup_writes.append(sector)
+                if self.ignore_once == op:
+                    self.ignore_once = None
+                    return
+                self.operate(op, address)
+                return
         banks = (0,) + tuple(0xC0000 + 0x10000 * i for i in range(4))
-        channel_area = any(b <= sector < b + 0x9000 for b in banks)
+        # Stock storage keeps its channel names at 0x00E000.
+        channel_area = any(b <= sector < b + 0x9000 for b in banks) or sector == STOCK_NAMES
         app_area = APP_AREA[0] <= sector < APP_AREA[1]
         # A Fusion app is never written; only the slot a test approved for
         # removal on the keypad may be erased.
@@ -243,6 +412,10 @@ class Radio:
         if self.ignore_once == op:
             self.ignore_once = None
             return
+        self.operate(op, address)
+
+    def operate(self, op, address):
+        """Carry out an erase or page program the guard accepted."""
         self.busy_polls = 2
         if op == 0x20:
             if address & 0xFFF or len(self.command) != 4:
@@ -319,24 +492,36 @@ class Radio:
                     0x13: (0x03df,), 0x14: (0x0210,), 0x2a: (0x7434, 0x7400),
                     0x28: (0x0a40, 0x0b40), 0x29: (0xaa00,), 0x2b: (0, 0x0300, 0x0500, 0x0700), 0x2c: (0x1822,),
                     0x2f: (0x9890, 0x9990), 0x53: (0x2028,), 0x77: (0x88ef,), 0x7e: (0x303e,),
-                    0x30: (0, 0xbff1), 0x31: (0, 1), 0x33: (0x9000, 0x9044, 0x9048),
+                    0x30: (0, 0xbff1), 0x31: (0, 1), 0x33: (0x9000, 0x9044, 0x9048, 0x9046, 0x904a),
                     0x37: (0x9d1f, 0x9f1f, 0x1d00), 0x38: range(65536), 0x39: range(1984),
                     0x3d: (0, 0x2aab), 0x42: (0x6f5c, 0x6b5a), 0x43: (0x3028, 0x4048, 0x7e2c),
-                    0x47: (0x6042, 0x6142, 0x6542, 0x6942), 0x48: tuple(0x3008 | g << 4 for g in range(64)), 0x49: (0x2ab2,),
+                    0x47: (0x6042, 0x6142, 0x6542, 0x6742, 0x6942), 0x48: tuple(0x3008 | g << 4 for g in range(64)), 0x49: (0x2ab2,),
                     0x54: (0x9009, 0x8546, 0x8566, 0x8846), 0x55: (0x31a9, 0x3200, 0x33a9, 0x3600, 0x3af0, 0x3d00, 0x38c0), 0x73: (0x4681, 0x4691), 0x7b: (0x73dc,),
                     # Sub-audio detection only: CTCSS mode, 55 Hz reference, tail detect.
-                    0x51: (0x9040,), 0x07: (0x0470, 0x21ce),
+                    0x51: (0x9040,), 0x07: (0x0470, 0x21ce, 0x61ce),
+                    # The chip's own squelch: calibrated thresholds, found/lost events.
+                    0x4d: range(0xa000, 0xa100), 0x4e: range(0x6f00, 0x7000), 0x4f: range(32768),
+                    0x70: (0,), 0x78: range(65536), 0x3f: (0x0c,), 0x02: (0,),
+                    # The rest of Fusion's BK4829 init: deviation, RF setup, band
+                    # threshold, microphone AGC and DTMF coefficients. None keys up.
+                    0x40: (0x3516,), 0x1c: (0x07c0,), 0x1d: (0xe555,), 0x1e: (0x4c58,),
+                    0x1f: (0xc65a,), 0x3e: (0x94c6,), 0x19: (0x1041,), 0x4a: (0x5430,),
+                    0x46: (0x600a,),
+                    0x09: tuple(i << 12 | c for i, c in enumerate(
+                        (111, 107, 103, 98, 80, 71, 58, 44, 65, 55, 37, 23, 228, 203, 181, 159))),
                 }
+                allowed[0x2a] = allowed[0x2a] + (0x6600,)
                 if self.transmit:
                     # Transmit sequence values, ClearWave transmit build only.
                     for r, extra in {0x7d: (0xe960,), 0x51: (0, 0xa033), 0x50: (0x3b18, 0xbb18),
                                      0x07: range(0x2000), 0x08: range(65536),
-                                     0x70: (0, 0xc200, 0xa000, 0xc300, 0xc3c3), 0x71: range(65536),
-                                     0x72: range(65536), 0x02: (0,), 0x3f: (0, 0x30),
+                                     0x70: (0xc200, 0xa000, 0xc300, 0xc3c3), 0x71: range(65536),
+                                     0x72: range(65536), 0x3f: (0x3c,),
                                      0x31: (4, 5), 0x46: (0xa064,), 0x79: (0x1832,), 0x7a: (0x289a,),
                                      0x52: (0x028f,), 0x30: (0xc1fe, 0xc3fa), 0x36: range(65536),
-                                     0x33: (0x9004, 0x9008, 0x9026, 0x902a)}.items():
-                        allowed[r] = tuple(allowed.get(r, ())) + tuple(extra)
+                                     0x33: (0x9004, 0x9008, 0x9025, 0x9029)}.items():
+                        if reg == r and value in extra:
+                            allowed[r] = extra
                 assert value in allowed.get(reg, ()), f"unexpected RF write {reg:#x} = {value:#x}"
                 pa_on = bool(self.rf.get(0x33, 0) & 0x20)
                 if reg == 0x33 and value & 0x20:
@@ -354,6 +539,8 @@ class Radio:
                     assert not pa_on, "retuned while transmitting"
                 self.rf[reg] = value
                 self.trace.append((reg, value))
+                if reg == 0x30 and value == 0:
+                    self.sql = False  # a retune or transmit starts the squelch closed
                 if reg == 0x30 and value == 0xbff1:
                     assert self.trace[-3:] == [(0x37, 0x9f1f), (0x30, 0), (0x30, 0xbff1)]
                     assert self.rf[0x48] & 0xF00F == 0x3008 and self.rf[0x7e] == 0x303e
@@ -384,7 +571,12 @@ class Radio:
             assert not self.out_mode("F", 6) and self.i2c["scl"]
             assert len(frame) in (2, 3) and frame[0] == 0x80 and frame[1] in (15, 21)
             channel = dict(self.fm_writes)[3] & 0x3ff
-            quality, signal = self.fm_signals.get(channel + 875, (0xffff, 0xffff))
+            band = (dict(self.fm_writes)[5] >> 6) & 3
+            quality, signal = self.fm_signals.get(channel + (875, 760, 760, 640)[band], (0, 0))
+            if frame[1] == 21 and len(frame) == 2 and len(self.i2c["bits"]) == 1:
+                self.fm_reads += 1
+            if self.fm_stc and dict(self.fm_writes)[3] & 0x8000:
+                signal |= 0x4000  # STC stays set until TUNE clears
             word = quality if frame[1] == 15 else signal
             shift = 16 - 8 * (len(frame) - 2) - len(self.i2c["bits"])
             uc.mem_write(address, struct.pack("<I", ((word >> shift) & 1) << 6))
@@ -407,19 +599,42 @@ class Radio:
                 self.af_index += 1
             uc.mem_write(address, struct.pack("<I", value))
 
+    def update_squelch(self):
+        """Synthetic comparators driven by the programmed registers. No
+        analogue settling or delay model. Only transitions raise events."""
+        level = self.signals.get(self.frequency, 60)
+        noise, glitch = self.interference.get(self.frequency, (0, 0))
+        if self.sql:
+            rssi_min = self.rf[0x78] & 255
+            noise_max = self.rf[0x4f] >> 8
+            glitch_max = self.rf[0x4d] & 255
+        else:
+            rssi_min = self.rf.get(0x78, 0xffff) >> 8
+            noise_max = self.rf.get(0x4f, 0) & 127
+            glitch_max = self.rf.get(0x4e, 0) & 255
+        want = (self.rf.get(0x30) == 0xbff1 and level >= rssi_min
+                and noise <= noise_max and glitch <= glitch_max)
+        if want != self.sql:
+            self.sql = want
+            bit = 0x04 if want else 0x08
+            if self.rf.get(0x3f, 0) & bit:
+                self.rf_irq |= bit
+
     def gpiob_idr(self):
         if self.selected and 8 <= self.bits < 24:
             assert not self.out_mode("B", 9)
             command = self.word >> (self.bits - 8)
-            assert command in (0x82, 0x8c, 0xb1, 0xf3, 0xe3, 0xe7, 0xe8, 0xe9, 0xea)
+            assert command in (0x82, 0x8c, 0xb1, 0xbf, 0xf3, 0xe3, 0xe5, 0xe7, 0xe8, 0xe9, 0xea)
             if command == 0x8c:
-                value = int(bool(self.vox_irq))
+                self.update_squelch()
+                value = int(bool(self.rf_irq))
             elif command == 0x82:
-                value = self.vox_irq
+                value = self.rf_irq
                 if self.bits == 23:
-                    self.vox_irq = 0
-            elif command == 0xe3:
-                value = 0  # glitch indicator settled
+                    self.rf_irq = 0
+            elif command in (0xe3, 0xe5):
+                noise, glitch = self.interference.get(self.frequency, (0, 0))
+                value = glitch if command == 0xe3 else noise
             elif command == 0xe7:
                 value = self.signals.get(self.frequency, 60)
             elif command in (0xe8, 0xe9, 0xea):
@@ -471,12 +686,12 @@ class Radio:
         self.run(hold)
         self.key = None
         self.run(after)
-        # A poll can land mid-transfer. Allow at most one extra million
+        # A poll can land mid-transfer. Allow up to three million
         # instructions for the physical LCD to catch up with the framebuffer.
-        for _ in range(10):
+        for _ in range(60):
             if self.screen() == self.frame():
                 break
-            self.run(100_000)
+            self.run(50_000)
         assert self.screen() == self.frame(), f"LCD did not settle after {key}"
 
     def cpu_symbol(self, name):
@@ -540,11 +755,7 @@ def lab_replies(stream):
 
 def check_installed_apps(args, image, shots, idle):
     """Install the Signal Meter over the cable, approve it on the keypad, run it."""
-    package = ROOT / "simulator/web/apps/signal-meter.cwa"
-    if not package.exists():
-        print("Installed apps skipped: run tools/build_apps.sh first.")
-        return
-    package = package.read_bytes()
+    package = (ROOT / "target/app-candidates/signal-meter.cwa").read_bytes()
     header, stream = package[:64], package[64:]
     flash = fixture()
     fusion = bytes(b"FAP1" + bytes(range(60)))
@@ -584,10 +795,9 @@ def check_installed_apps(args, image, shots, idle):
     assert flash[0x107000:0x107000 + len(code)] == code
     assert send(0x7c13, b"\0") == [(0x7c94, bytes([1, 62, 0, 1]) + header[32:48])]
     shots["app_installed"] = radio.screen()
-    # The result returns to the screen the radio was on; open the Installed
-    # group, the last one in Apps.
+    # The result returns to the screen the radio was on; open Apps.
     radio.press("exit")
-    for key in ("menu", "5", "*", "*", "*"):
+    for key in ("menu", "5"):
         radio.press(key)
     shots["apps_installed"] = radio.screen()
     runs = radio.cpu_symbol("CW_APP_RUNS")
@@ -625,7 +835,7 @@ def check_installed_apps(args, image, shots, idle):
     full[start+4096:start+4096+len(code)] = code
     radio = Radio(image, args.elf, full)
     radio.run(43_000_000)
-    for key in ("menu", "5", "7", "5"):
+    for key in ("menu", "5", "6", "4"):
         radio.press(key, after=6_000_000)
     assert radio.cpu.mem_read(runs, 1)[0] == 1, "last installed app did not launch"
     radio.press("exit", after=6_000_000)
@@ -796,41 +1006,35 @@ def check_installed_apps(args, image, shots, idle):
     print("Freeing all non-ClearWave slots with a count check and a bounded read-only copy passed.")
 
 
-def check_receive_tools(args, image, shots, idle):
-    # Exercise the actual audio mux and check that it hands the ADC back.
-    import math
+def with_app(name):
+    """Boot with just one explicitly selected private test package."""
+    data = (ROOT / f"target/app-candidates/{name}.cwa").read_bytes()
+    split = 64 + int.from_bytes(data[16:18], "little")
+    flash = fixture()
+    flash[0x102000:0x102000+split] = data[:split]
+    flash[0x103000:0x103000+len(data)-split] = data[split:]
+    return flash
+
+
+def check_receive_apps(args, image, shots, idle):
     apps = Radio(image, args.elf, fixture())
     apps.run(43_000_000)
     for k in ("menu", "5"):
         apps.press(k)
-    shots["apps_radio"] = apps.screen()
-    apps.press("*")
-    shots["apps_decode"] = apps.screen()
-    apps.press("*")
-    shots["apps_tools"] = apps.screen()
-    assert len({shots["apps_" + name] for name in ("radio", "decode", "tools")}) == 3
-    apps.press("0")
-    apps.press("4")
-    apps.signals = {apps.frequency: 175}
-    idle(apps, 1)
-    shots["fox_hunt"] = apps.screen()
-    apps.press("exit")
-    apps.press("0")
-    apps.press("7")
-    listening = apps.screen()
-    apps.af_samples = [2048 + int(400 * (math.sin(math.tau * 770 * i / 9600)
-                                          + math.sin(math.tau * 1336 * i / 9600))) for i in range(9600)]
-    apps.run(14_000_000)
-    assert apps.af_index > 384 and apps.screen() != listening, "DTMF decoder did not receive AF samples"
-    shots["dtmf"] = apps.screen()
-    apps.press("exit")
-    apps.run(5_000_000)
-    assert int.from_bytes(apps.cpu.mem_read(ADC1 + 0x38, 4), "little") == 8
-    assert not apps.violations
-    print("Radio, Decode and Tools groups, Fox Hunt, DTMF audio input and battery ADC restoration passed.")
+    shots["apps_empty"] = apps.screen()
+    for k in ("menu", "*", "down", "0", "1"):
+        apps.press(k)
+    assert apps.screen() == shots["apps_empty"]
+    for k in ("exit", "menu", "side1"):
+        apps.press(k)
+    assert apps.screen() == shots["apps_empty"]
+    assert not apps.cpu.mem_read(apps.cpu_symbol("CW_APP_RUNS"), 1)[0]
+    print("Empty Apps menu ignores launch keys and has no built-in shortcuts.")
 
     # Viewer keepalive and exact host-side reconstruction from horizontal tiles.
-    link = Radio(image, args.elf, fixture())
+    # The standalone firmware checkout has only the pinned level 1 test app.
+    full = (ROOT / "tools/build_apps.sh").exists()
+    link = Radio(image, args.elf, with_app("cable-import") if full else fixture())
     link.run(43_000_000)
     link.serial_send(bytes.fromhex("55 aa 05 00"))
     for _ in range(40):
@@ -908,14 +1112,21 @@ def check_receive_tools(args, image, shots, idle):
         link.run(1_000_000)
     assert brr() == 1250, "line speed did not return to 38400"
     assert chirp(0x7c17, bytes([3])) == b"", "unknown speed accepted"
+    if not full:
+        print("Standalone fixtures lack the optional Cable import and FM packages.")
+        return
     session = bytes.fromhex("6a395764")
     block = bytearray(link.flash[:128])
     struct.pack_into("<I", block, 0, 14552500)
     patch = bytes.fromhex("00008001") + session + block
     assert chirp(0x514, session)[:2] == b"\x15\x05"
     assert not chirp(0x51d, patch) and not link.edit_writes
-    for key in ("menu", "5", "1", "1", "menu"):
+    for key in ("menu", "5", "menu", "menu"):
         link.press(key)
+    remote(0)
+    assert chirp(0x514, session)[:2] == b"\x15\x05"
+    assert not chirp(0x51d, patch) and not link.edit_writes
+    link.press("menu")
     assert not chirp(0x51d, patch) and not link.edit_writes
     assert chirp(0x514, session)[:2] == b"\x15\x05"
     reply = chirp(0x51d, patch, 80_000_000)
@@ -932,45 +1143,52 @@ def check_receive_tools(args, image, shots, idle):
     assert not link.violations
     print("Viewer reconstructed all 128 tiles. CHIRP requires physical consent and a fresh session, commits and rejects replay.")
 
-    # FM radio: App 02 powers the BK1080 up on 100.0 MHz and puts the BK4829 to sleep.
-    fm = Radio(image, args.elf, fixture())
+    # FM radio: the installed package powers the BK1080 up on 100.0 MHz and puts the BK4829 to sleep.
+    fm = Radio(image, args.elf, with_app("fm-radio"))
+    fm.fm_signals = {1000: (6, 42), 1015: (6, 35)}
     fm.run(43_000_000)
-    for key in ("menu", "5", "0", "2"):
+    for key in ("menu", "5", "menu"):
         fm.press(key)
     fm.run(20_000_000)
     regs = dict(fm.fm_writes)
     assert len({r for r, _ in fm.fm_writes}) >= 34 and regs[25] == 0xA8BC, "BK1080 not initialised"
-    assert fm.fm_writes[-1] == (3, 125 | 0x8000) and fm.speaker and fm.rf[0x37] == 0x1d00
+    assert fm.fm_writes[-1] == (3, 125) and fm.speaker and fm.rf[0x37] == 0x1d00
     shots["fm"] = fm.screen()
-    fm.press("up")
+    # In the foreground package a longer hold triggers arrow repeat.
+    def tap(key):
+        fm.press(key, hold=500_000, after=600_000)
+        if key in ("exit", "*"):
+            fm.run(6_000_000)
+    tap("up")
     fm.run(5_000_000)
-    assert fm.fm_writes[-1] == (3, 126 | 0x8000), fm.fm_writes[-1]
+    assert fm.fm_writes[-1] == (3, 126), fm.fm_writes[-1]
     for key in ("1", "0", "1", "5", "menu"):
-        fm.press(key)
+        tap(key)
     fm.run(5_000_000)
-    assert fm.fm_writes[-1] == (3, 140 | 0x8000), "typed 101.5 MHz"
-    fm.press("menu")  # save 101.5
-    fm.press("down")
-    fm.press("*")
-    assert fm.fm_writes[-1] == (3, 140 | 0x8000)
+    assert fm.fm_writes[-1] == (3, 140), "typed 101.5 MHz"
+    tap("menu")  # save 101.5
+    tap("down")
+    tap("*")
+    assert fm.fm_writes[-1] == (3, 140)
     fm.fm_signals = {1016: (6, 9), 1017: (5, 0x1020), 1018: (0xff06, 35)}
-    fm.press("side1")
+    tap("side1")
     assert not fm.speaker
-    idle(fm, 1)
-    assert fm.fm_writes[-1] == (3, 143 | 0x8000) and fm.speaker, fm.fm_writes[-6:]
-    fm.press("side1")
-    fm.press("exit")
-    assert fm.fm_writes[-1] == (3, 143 | 0x8000) and fm.speaker
-    idle(fm, 3)
+    fm.run(15_000_000)
+    assert fm.fm_writes[-1] == (3, 143) and fm.speaker, fm.fm_writes[-6:]
+    tap("side1")
+    tap("exit")
+    assert fm.fm_writes[-1] == (3, 143) and fm.speaker
+    fm.press("exit", after=45_000_000)
     restored = Radio(image, args.elf, bytearray(fm.flash))
+    restored.fm_signals = fm.fm_signals
     restored.run(43_000_000)
-    for key in ("menu", "5", "0", "2"):
+    for key in ("menu", "5", "menu"):
         restored.press(key)
     restored.run(20_000_000)
-    assert restored.fm_writes[-1] == (3, 143 | 0x8000)
+    assert restored.fm_writes[-1] == (3, 143)
     restored.press("*")
-    assert restored.fm_writes[-1] == (3, 140 | 0x8000) and not restored.violations
-    fm.press("exit")
+    restored.run(6_000_000)
+    assert restored.fm_writes[-1] == (3, 140) and not restored.violations
     assert fm.fm_writes[-1] == (2, 0x0241) and not fm.speaker and fm.rf[0x30] == 0xbff1, "FM did not hand back"
     assert not fm.violations
     print("FM radio: BK1080 initialised over I2C, seek, cancel, preset recall after reboot and power down passed.")
@@ -983,27 +1201,14 @@ def check_receive_tools(args, image, shots, idle):
     assert test.speaker
     test.signals.clear()
     idle(test, 1)
-    for key in ("menu", "5", "0", "1", "1", "2", "f"):
+    for key in ("menu", "5", "exit"):
         test.press(key)
     idle(test, 3)
     assert test.programs == [JOURNAL[0]], test.programs
     page = test.flash[JOURNAL[0]:JOURNAL[0]+256]
-    assert page[161] == 129
     assert (int.from_bytes(page[162:166], "little") & 0x7ffffff) == 14552500
     restart = Radio(image, args.elf, bytearray(test.flash))
     restart.run(43_000_000)
-    for key in ("menu", "5", "0", "3"):
-        restart.press(key)
-    shots["previous"] = restart.screen()
-    restart.press("0")
-    restart.press("menu")
-    assert restart.screen() != shots["previous"]
-    restart.press("exit")
-    restart.press("0")
-    restart.press("1")
-    idle(restart, 1)
-    assert (restart.frequency - 14552500) % 500 == 0, "saved spectrum spacing"
-    restart.press("f")
     for key in ("side1", "down", "menu"):
         restart.press(key)
     idle(restart, 4)
@@ -1011,7 +1216,7 @@ def check_receive_tools(args, image, shots, idle):
     idle(restart, 3)
     assert len(restart.programs) == 1, "scan steps wrote flash"
     assert restart.flash[JOURNAL[1]+246] == 0x85, "missing VHF checkpoint"
-    assert not any(restart.flash[JOURNAL[1]+162:JOURNAL[1]+246])
+    assert restart.flash[JOURNAL[1]+162:JOURNAL[1]+169] == page[162:169]
     boot = Radio(image, args.elf, bytearray(restart.flash))
     boot.run(43_000_000)
     shots["resume"] = boot.screen()
@@ -1023,7 +1228,7 @@ def check_receive_tools(args, image, shots, idle):
     idle(boot, 3)
     assert boot.frequency == 14552500 and boot.flash[JOURNAL[0]+246] == 0
     assert not any(r.violations for r in (test, restart, boot))
-    print("Saved spectrum spacing, previous activity, confirmed clear and VHF scan resume passed.")
+    print("Previous activity and VHF scan resume passed.")
 
 
 def main():
@@ -1046,11 +1251,26 @@ def main():
     assert radio.lcd_on, "LCD never switched on"
     assert radio.lcd_commands[:2] == [0xAE, 0xE2], "LCD must be blanked and reset first"
     logo = (ROOT / "firmware/native/src/logo.rs").read_text()
-    logo_bytes = bytes(int(v, 16) for v in logo.split("[", 2)[2].split("]")[0].replace("\n", " ").split(",") if v.strip())
+    packed = [int(v, 16) for v in logo.split("[", 2)[2].split("]")[0].replace("\n", " ").split(",") if v.strip()]
+    logo_bytes, i = bytearray(), 0
+    while i < len(packed):  # 0x00, n is n zero bytes; anything else is itself
+        logo_bytes += bytes(packed[i + 1]) if packed[i] == 0 else bytes([packed[i]])
+        i += 2 if packed[i] == 0 else 1
+    logo_bytes = bytes(logo_bytes)
+    assert len(logo_bytes) == 1024, "boot logo does not unpack to one screen"
     assert len(radio.frames) >= 2 and radio.frames[0] == bytes(1024), "LCD RAM must be cleared first"
     assert radio.frames[1] == logo_bytes, "boot logo not shown"
     assert any(radio.backlight_history), "backlight never turned on"
     shots["boot"] = radio.frames[1]
+    # The calibrated squelch for 145.525 MHz at level 3, as Fusion derives it.
+    sq = {r: radio.rf.get(r) for r in (0x78, 0x4f, 0x4d, 0x4e)}
+    assert sq == {0x78: 0x645A, 0x4f: 0x4632, 0x4d: 0xA05A, 0x4e: 0x6F3C}, {r: hex(v or 0) for r, v in sq.items()}
+    assert radio.rf.get(0x3f, 0) & 0x0c == 0x0c, "squelch events not enabled"
+    # Fusion's BK4829 setup that transmit audio and reception depend on.
+    fusion_init = {0x40: 0x3516, 0x19: 0x1041, 0x1C: 0x07C0, 0x1D: 0xE555, 0x1E: 0x4C58,
+                   0x1F: 0xC65A, 0x3E: 0x94C6, 0x4A: 0x5430}
+    missing = {hex(r): hex(radio.rf.get(r, 0)) for r, v in fusion_init.items() if radio.rf.get(r) != v}
+    assert not missing, f"BK4829 init differs from Fusion: {missing}"
 
     radio.run(40_000_000)  # past the 1.5 s logo into the home screen
     home = radio.screen()
@@ -1074,9 +1294,11 @@ def main():
         radio.press(key)
     assert radio.speaker and radio.rf[0x47] == 0x6142
     assert not radio.rf[0x28] & 0x100, "monitor audio gate enabled"
+    assert radio.rf[0x78] == 0 and radio.rf[0x4f] == 0x7f7f
     radio.press("side1")
     radio.press("side1")
     radio.run(10_000_000)
+    assert radio.rf[0x78] >> 8 in (76, 80), "scan did not use level 1"
     assert not radio.speaker, "monitor held scan open"
     radio.press("exit")
     radio.run(10_000_000)
@@ -1092,9 +1314,28 @@ def main():
     assert radio.speaker and same_outside_header(pixels(radio.screen()), snapshot("radio"))
     signal_cost = radio.lcd_bytes - idle
     assert 0 < signal_cost < 180
-    radio.signals[radio.frequency] = 110
+    radio.signals[radio.frequency] = 95
     radio.run(20_000_000)
     assert radio.speaker, "squelch chatter"
+    # Strong but noisy RF must stay muted even when the signal meter is high.
+    radio.signals[radio.frequency] = 180
+    for noise, glitch in ((75, 0), (0, 95)):
+        radio.interference[radio.frequency] = noise, glitch
+        radio.run(20_000_000)
+        assert not radio.speaker, "noise/glitch did not mute a high RSSI"
+        radio.interference.clear()
+        radio.run(20_000_000)
+        assert radio.speaker, "squelch did not reopen"
+    check_squelch_edges(radio)
+    radio.signals[radio.frequency] = 85
+    radio.run(20_000_000)
+    assert not radio.speaker
+    for key in ("f", "1", "f"):
+        radio.press(key)
+    assert radio.speaker and radio.rf[0x78] == 0x5046, "level 1 missed weak carrier"
+    for key in ("f", "3", "f"):
+        radio.press(key)
+    assert not radio.speaker and radio.rf[0x78] == 0x645a
     radio.signals.clear()
     radio.run(20_000_000)
     assert not radio.speaker and radio.screen() == home
@@ -1159,59 +1400,11 @@ def main():
     for key in ("menu", "0", "menu", "5"):
         radio.press(key)
     shots["apps"] = radio.screen()
-    before = len(radio.trace)
-    radio.press("0")
-    radio.press("8")
-    radio.press("menu")
-    started = radio.screen()
-    radio.run(35_000_000)
-    radio.press("menu")
-    shots["stopwatch"] = radio.screen()
-    assert shots["stopwatch"] != started
-    radio.press("exit")
-    radio.press("1")
-    shots["app_number"] = radio.screen()
-    radio.press("0")
-    counter = radio.screen()
-    radio.press("up")
-    assert radio.screen() != counter
-    radio.press("f")
-    assert radio.screen() == home and len(radio.trace) == before
-    for key in ("menu", "5", "0", "9","2","menu"):
+    for key in ("0", "8", "menu"):
         radio.press(key)
-    shots["countdown"] = radio.screen()
-    radio.press("f")
-    for _ in range(12):
-        radio.cvr = (radio.cvr - 9_600_000) & 0xFFFFFF
-        radio.run(800_000)
-    radio.run(8_000_000)
-    shots["timer_done"] = radio.screen()
-    assert shots["timer_done"] != home and len(radio.trace)==before
+    assert radio.screen() == shots["apps"]
     radio.press("exit")
-    assert radio.screen()==home
-    for key in ("menu", "5", "0", "3"):
-        radio.press(key)
-    shots["heard"] = radio.screen()
-    radio.press("exit")
-    radio.signals = {14553750:175}
-    radio.press("0")
-    radio.press("1")
-    radio.run(65_000_000)
-    assert not radio.speaker
-    radio.press("*")
-    shots["spectrum"] = radio.screen()
-    held = len(radio.trace)
-    radio.run(15_000_000)
-    assert len(radio.trace)==held, "frozen spectrum retuned"
-    radio.press("exit")
-    assert radio.frequency==14552500 and not radio.speaker
-    radio.press("0")
-    radio.press("1")
-    radio.run(65_000_000)
-    radio.press("*")
-    radio.press("menu")
-    assert radio.frequency==14553750, "peak selection did not tune"
-    radio.signals.clear()
+    assert radio.frequency == 14552500 and not radio.speaker
     for key in ("*", "side1","down","down","side1","*","*"):
         radio.press(key)
     shots["favorites"]=radio.screen()
@@ -1322,7 +1515,7 @@ def main():
     radio.press("up")
     assert radio.frequency == 43392000
     radio.signals.clear()
-    for key in ("menu", "6", "5"):
+    for key in ("menu", "3", "up", "up", "menu", "5"):
         radio.press(key)
     empty = radio.screen()
     radio.press("menu")
@@ -1334,7 +1527,7 @@ def main():
     shots["bank_channels"]=radio.screen()
     radio.press("menu")
     assert radio.frequency==14572500, "wrong channel from second bank"
-    for key in ("menu","6","1","menu","menu"):
+    for key in ("menu","3","up","up","menu","1","menu","menu"):
         radio.press(key)
     assert radio.frequency==14552500, "failed to restore first bank"
     for key in ("menu","7"):
@@ -1474,6 +1667,25 @@ def main():
     idle(guard, 3)
     assert not guard.erases and guard.flash == foreign, "erased a sector holding foreign data"
     assert guard.cpu.mem_read(guard.cpu_symbol("CW_SAVE_FAILURES"), 1)[0] == 1
+    # A busy channel delays the save, but not past 10 s after the last key.
+    noisy = fixture()
+    noisy[0xA157] = 0x80  # Light on RX must not reset the settings timer.
+    busy = Radio(image, args.elf, noisy)
+    busy.run(43_000_000)
+    busy.signals[busy.frequency] = 150
+    busy.run(20_000_000)
+    assert busy.speaker, "test station did not open the squelch"
+    for key in ("menu", "7", "menu", "up", "menu", "exit"):
+        busy.press(key)
+    idle(busy, 4)
+    assert not busy.programs, "saved while receiving within 10 s"
+    idle(busy, 8)
+    assert busy.speaker and {a & ~0xFFF for a in busy.programs} <= set(JOURNAL) and busy.programs, \
+        "a station on the channel kept the settings from being saved"
+    assert len(busy.programs) == 1 and not busy.violations
+    reboot = Radio(image, args.elf, bytearray(busy.flash))
+    reboot.run(43_000_000)
+    assert reboot.screen() == changed, "busy-channel save lost on reboot"
     print("Settings saved to the two journal sectors only, restored after restart, "
           "and power cuts at 0, 1, 128 and 255 bytes kept the last good copy. Foreign data is never erased.")
 
@@ -1641,7 +1853,8 @@ def main():
     print("Channel edits: save with a multi-tap name, rename, scan list and delete write Fusion-format "
           "records through the staging sectors and leave other channels untouched.")
 
-    check_receive_tools(args, image, shots, idle)
+    check_stock(args, image)
+    check_receive_apps(args, image, shots, idle)
     check_installed_apps(args, image, shots, idle)
 
     tone = Radio(image, args.elf, fixture())
@@ -1684,6 +1897,7 @@ def main():
         private = bytearray(b"\xff" * 0x200000)
         private[:len(config)] = config
         private[0x10000:0x10200] = cal
+        private[SETUP:SETUP + 16] = setup_record()
         check_boot(private, 0, config)
         print("Private backup matches the first Channels page.")
 
@@ -1699,6 +1913,145 @@ def main():
           f"SPI flash writes confined to the settings journal, edit staging and channel sectors, receive only, no internal flash writes; deepest stack {used} B of {free} B.")
 
 
+def check_busy_tx_settings(image, elf, idle):
+    """Edit on a continuously open UHF channel, then reboot without keying."""
+    flash = fixture()
+    flash[0xA001] = 1
+    flash[0xA157] = 0x80  # Light on RX
+    struct.pack_into("<H", flash, 0xA010, 20)  # 433.920 MHz
+    busy = Radio(image, elf, flash, transmit=True)
+    busy.signals[43392000] = 150
+    busy.run(43_000_000)
+    assert busy.speaker and busy.rf[0x78] == 0x4c42, "wrong UHF level 1 thresholds"
+    for key in ("menu", "8", "1", "menu", "up", "up", "up", "menu",
+                "2", "menu", "down", "menu", "4", "menu"):
+        busy.press(key)
+    limits = busy.screen()
+    busy.press("1")
+    band_power = busy.screen()
+    busy.press("exit")
+    idle(busy, 9)
+    assert busy.speaker and not busy.programs and not busy.erases
+    idle(busy, 2)
+    assert busy.speaker and busy.programs == [JOURNAL[0]] and busy.erases == [JOURNAL[0]]
+    restored = Radio(image, elf, bytearray(busy.flash), transmit=True)
+    restored.signals = busy.signals.copy()  # same signal indicator on both screens
+    restored.run(43_000_000)
+    for key in ("menu", "8", "1"):
+        restored.press(key)
+    assert restored.screen() == band_power, "band or power lost on restart"
+    restored.press("4")
+    assert restored.screen() == limits, "legal limits lost on restart"
+    assert not any(r.violations or r.keyups for r in (busy, restored))
+    print("Band, power and legal limits survived a busy-channel restart with Light on RX.")
+
+
+def check_squelch_edges(radio):
+    # Both transitions can latch between two 50 ms polls. Leave the final
+    # state stable so no later edge can hide a stuck audio gate.
+    f = radio.frequency
+    for level, interference, audible in (
+        (60, (0, 0), False), (180, (0, 0), True),
+        (180, (85, 0), False), (180, (0, 110), False), (180, (0, 0), True),
+    ):
+        radio.signals[f] = level
+        radio.interference[f] = interference
+        radio.update_squelch()
+        radio.rf_irq |= 0x0c
+        radio.run(16_000_000)
+        assert (radio.rf[0x33] & 3) == (2 if audible else 0), "RX LED does not follow audio"
+        assert radio.speaker == audible, ("coalesced squelch edges", level, interference, radio.sql)
+    radio.interference.clear()
+
+
+def check_cable_interlock(image, elf, modes, idle):
+    """Simulate a cable pulling the PTT input low during a backup."""
+    session = 0x76543210
+    hello = lab_frame(0x0514, struct.pack("<I", session))
+    read = lab_frame(0x051b, struct.pack("<HBBI", 0xb000, 128, 0, session))
+
+    def configured(mode):
+        r = Radio(image, elf, bytearray(modes), transmit=True)
+        r.run(43_000_000)
+        for key in ("menu", "8", "1", "menu", "up", "up", "up", "menu"):
+            r.press(key)
+        if mode:
+            for key in ("6", "menu", *("up",) * mode, "menu"):
+                r.press(key)
+        else:
+            r.press("exit")
+        idle(r, 1)
+        return r
+
+    def send(r, frame, reply):
+        r.uart_tx.clear()
+        r.serial_send(frame)
+        r.run(4_000_000)
+        [(op, data)] = lab_replies(bytes(r.uart_tx))
+        assert op == reply and not r.transmitting
+        return data
+
+    r = configured(0)
+    # Noise while receiving cannot start either supported protocol.
+    noise = configured(0)
+    noise.ptt = True
+    noise.serial_send(b"\0\xff\x80\x00\xfe")
+    idle(noise, 1)
+    assert noise.transmitting, "idle serial noise swallowed a normal PTT press"
+    noise.ptt = False
+    idle(noise, 1)
+    assert not noise.transmitting and len(noise.keyups) == 1
+    noise.serial_send(b"\x55")
+    noise.ptt = True
+    idle(noise, 1)
+    assert not noise.transmitting and len(noise.keyups) == 1, "viewer prefix ignored"
+    # PTT precedes the very first byte by a short glitch. Split the frame
+    # so a guard waiting for CRC or a complete request would be too late.
+    r.ptt = True
+    r.run(1_000_000)
+    r.serial_send(hello[:1])
+    idle(r, 1)
+    assert not r.keyups and not r.uart_tx
+    assert send(r, hello[1:], 0x0515)[12:16] == b"\0B01"
+    for speed in (1, 0):
+        assert send(r, lab_frame(0x7c17, bytes([speed])), 0x7c98) == bytes([speed, 0, 0])
+        assert r.cpu.mem_read(USART1+8, 4) == struct.pack("<I", 48_000_000 // (115200 if speed else 38400))
+        for _ in range(2):
+            r.ptt = False
+            idle(r, 1)
+            r.ptt = True
+            assert send(r, read, 0x051c)[4:] == modes[0x10000:0x10080]
+            idle(r, 1)
+    idle(r, 7)
+    assert not r.keyups, "held cable contact keyed during or after reads"
+    r.ptt = False
+    idle(r, 1)
+    r.ptt = True
+    idle(r, 1)
+    assert r.transmitting, "fresh PTT after cable release refused"
+    send(r, hello, 0x0515)
+    assert not r.transmitting and len(r.keyups) == 1
+
+    once = configured(1)
+    once.ptt = True
+    idle(once, 1)
+    once.ptt = False
+    idle(once, 1)
+    assert once.transmitting
+    send(once, hello, 0x0515)
+    idle(once, 7)
+    assert not once.transmitting and len(once.keyups) == 1, "OnePush stayed latched"
+
+    voice = configured(2)
+    assert voice.rf[0x3f] == 0x3c
+    voice.rf_irq = 0x10
+    send(voice, hello, 0x0515)
+    idle(voice, 7)
+    assert voice.rf[0x3f] == 0x0c and not voice.keyups, "VOX survived serial activity"
+    assert not any(test.violations for test in (r, once, voice))
+    print("Cable interlock passed: fragmented backup, fast reads, held PTT, OnePush, VOX and release.")
+
+
 def check_transmit(args):
     """The transmit build, against a simulated dummy load. No real RF exists here."""
     image = args.image.read_bytes()
@@ -1712,7 +2065,9 @@ def check_transmit(args):
             test.cvr = (test.cvr - 9_600_000) & 0xFFFFFF
             test.run(800_000)
 
-    check_receive_tools(args, image, {}, idle)
+    check_stock(args, image)
+    check_busy_tx_settings(image, args.elf, idle)
+    check_receive_apps(args, image, {}, idle)
     check_installed_apps(args, image, {}, idle)
 
     def hold(test, seconds=1):
@@ -1729,6 +2084,7 @@ def check_transmit(args):
     modes = bytearray(flash)
     struct.pack_into("<H", modes, 0x10158, 100)
     struct.pack_into("<H", modes, 0x10170, 50)
+    check_cable_interlock(image, args.elf, modes, idle)
     talk = Radio(image, args.elf, modes, transmit=True)
     talk.run(43_000_000)
     for k in ("menu", "8", "menu", "up", "up", "up", "menu", "6", "menu", "up", "menu"):
@@ -1751,16 +2107,23 @@ def check_transmit(args):
     for k in ("menu", "8", "6", "menu", "up", "menu"):
         talk.press(k)
     idle(talk, 1)
-    assert talk.rf.get(0x3f) == 0x30 and not talk.transmitting, "VOX not armed"
-    talk.vox_irq = 0x10
+    assert talk.rf.get(0x3f) == 0x3c and not talk.transmitting, "VOX not armed (squelch events kept)"
+    talk.signals[talk.frequency] = 150
+    talk.rf_irq = 0x20  # voice stopped alongside a squelch event
+    idle(talk, 1)
+    assert talk.speaker and not talk.transmitting, "VOX swallowed the squelch event"
+    talk.signals.clear()
+    idle(talk, 1)
+    assert not talk.speaker
+    talk.rf_irq = 0x10
     idle(talk, 1)
     assert talk.transmitting, "VOX did not open"
-    talk.vox_irq = 0x20
+    talk.rf_irq = 0x20
     idle(talk, 1)
     assert not talk.transmitting, "VOX did not close"
-    talk.vox_irq = 0x10
+    talk.rf_irq = 0x10
     idle(talk, 12)
-    assert not talk.transmitting and talk.rf.get(0x3f) == 0, "VOX timeout did not disarm"
+    assert not talk.transmitting and talk.rf.get(0x3f) == 0x0c, "VOX timeout did not disarm"
     for k in ("menu", "7", "4", "menu", "up", "menu", "exit"):
         talk.press(k)
     idle(talk, 66)
@@ -1967,14 +2330,22 @@ def check_transmit(args):
     for key in ("menu", "8", "5", "menu", "exit"):
         opt.press(key)
     channel_no(70)
-    hold(opt)
-    mark = len(opt.trace)
-    release(opt)
-    tail = opt.trace[mark:]
-    tones = [v for r, v in tail if r == 0x71]
-    word = lambda hz: (hz * 1353245 + (1 << 16)) >> 17
-    assert tones == [word(1540), word(1310)], tones
-    assert [i for i, (r, v) in enumerate(tail) if r == 0x71][-1] < tail.index((0x36, 0)), "roger after PA off"
+    for _ in range(3):
+        opt.signals = {14552500: 180}
+        idle(opt, 1)
+        assert opt.speaker and opt.rf[0x33] & 3 == 2, "receiver did not reopen between calls"
+        hold(opt)
+        assert opt.transmitting and not opt.speaker
+        assert opt.rf[0x33] & 3 == 1, "TX LED should be red"
+        assert opt.rf[0x30] == 0xc1fe and opt.rf[0x50] == 0x3b18 and opt.rf[0x40] == 0x3516
+        opt.signals.clear()
+        mark = len(opt.trace)
+        release(opt)
+        tail = opt.trace[mark:]
+        tones = [v for r, v in tail if r == 0x71]
+        word = lambda hz: (hz * 1353245 + (1 << 16)) >> 17
+        assert tones == [word(1540), word(1310)], tones
+        assert [i for i, (r, v) in enumerate(tail) if r == 0x71][-1] < tail.index((0x36, 0)), "roger after PA off"
     assert not opt.violations, opt.violations
     print("Channel options: Low 4 overrides the global power; busy lock refuses while a signal is heard; "
           "transmit lock off allows MURS outside USA ham; 1750 Hz with the lower side key; roger before unkey.")

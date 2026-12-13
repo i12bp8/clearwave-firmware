@@ -112,10 +112,8 @@ impl Ui {
         p[131] = self.brightness;
         // Bit 3 marks the saver as set, so 0 (off) differs from an old record.
         p[132] = self.power.saver | 8 | self.power.auto_off << 4;
-        p[133..135].copy_from_slice(&self.fm.committed().to_le_bytes());
-        p[135..161].copy_from_slice(&self.fm.saved);
+        // Bytes 133..162 are reserved for legacy app settings.
         let d = &self.discovery;
-        p[161] = d.spacing as u8 | (u8::from(d.peaks) << 7);
         // Twelve 7-byte rows: 27 frequency bits, four peak bits, channel
         // plus one in 11 bits (zero means VFO), 13 bits of whole seconds.
         for (row, hit) in p[HISTORY..CHECKPOINT]
@@ -147,6 +145,7 @@ impl Ui {
         Some(p)
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn save_preferences(
         &self,
         pages: &mut impl Pages,
@@ -175,6 +174,7 @@ impl Ui {
     }
 
     /// Call on fresh boot after loading defaults. Returns the saved squelch.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn restore_preferences(
         &mut self,
         pages: &impl Pages,
@@ -207,23 +207,12 @@ impl Ui {
         if p[131] != 0 {
             self.brightness = p[131];
         }
-        let fm = u16::from_le_bytes([p[133], p[134]]);
-        if (875..=1080).contains(&fm) {
-            self.fm.station = fm;
-            self.fm.saved.copy_from_slice(&p[135..161]);
-        }
         if p[132] & 8 != 0 {
             self.power.saver = p[132] & 7;
             self.power.auto_off = p[132] >> 4;
         }
         let d = &mut self.discovery;
-        d.spacing = usize::from(p[161] & 127);
-        if d.spacing >= super::discovery::LABELS.len() {
-            d.spacing = 0;
-        }
-        d.peaks = p[161] & 128 != 0;
         d.count = 0;
-        d.selected = 0;
         self.scan.fav_len = 0;
         self.scan.list = 25;
         if p[20] == catalog.active_bank() {
@@ -412,14 +401,8 @@ mod tests {
         b.tick(1100);
         b.observe(hit.freq, hit.channel, 1);
         assert!(!b.discovery.hits[0].previous && b.discovery.hits[1].previous);
-        b.open_tool(3, 1250);
-        b.tool_key(Key::Digit(0));
-        b.tool_key(Key::Exit);
-        assert_eq!(b.discovery.count, 13);
-        b.tool_key(Key::Digit(0));
-        b.tool_key(Key::Menu);
-        b.tool_key(Key::Function);
-        b.observe(hit.freq, hit.channel, 1);
+        b.discovery.count = 0;
+        b.observe(14_552_500, Some(12), 5);
         assert_eq!(b.discovery.count, 1);
         let mut c = ui();
         c.restore_preferences(
@@ -473,28 +456,5 @@ mod tests {
             a.scan_key(Key::Menu, 500, ROWS),
             Some(RadioRequest::TuneChannel { id: 12 })
         );
-    }
-
-    #[test]
-    fn scope_maxima_survive_sweeps_but_only_options_survive_reboot() {
-        let mut m = memory();
-        let mut a = ui();
-        a.set_center(14_552_500);
-        a.open_tool(2, 1250);
-        a.tool_key(Key::Digit(1));
-        a.tool_key(Key::Digit(2));
-        a.spectrum_sample(7);
-        for _ in 0..31 {
-            a.spectrum_sample(2);
-        }
-        assert_eq!(a.discovery.levels[15], 7);
-        assert_eq!(a.save_preferences(&mut m, ROWS, 3), Save::Saved(0));
-        let mut b = ui();
-        b.restore_preferences(&m, ROWS);
-        b.set_center(14_552_500);
-        b.open_tool(2, 1250);
-        assert!(b.discovery.peaks && b.discovery.levels.iter().all(|&x| x == 0));
-        b.spectrum_sample(1);
-        assert_eq!(b.spectrum_probe(), Some(14_553_000));
     }
 }
