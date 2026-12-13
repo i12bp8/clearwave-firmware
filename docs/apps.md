@@ -2,11 +2,11 @@
 
 A ClearWave app is a small native Rust program. It gets the keypad, the 128 × 64 display, the receiver, the audio sampler, the broadcast FM chip and a little storage. You build it on your computer, try it in the browser simulator, then install it on your radio from Radio Lab.
 
-## API 5 preview
+## API 5
 
 [Run Pulse in the simulator](https://i12bp8.github.io/clearwave-site/?demo=pulse). Press **1** to inspect stack headroom and overruns, **M** to send the measurement to Pulse.Log, **M** again to save, then **2** to return. Reloading the page clears the simulated files. Pulse measures a generated tone when the simulated receiver hears the station at 145.525 MHz.
 
-**Check compatibility first.** The beta.11 installer supports API levels 1 and 2. Level 3 adds drawing, radio and transmit requests. Level 4 adds big apps. Use the simulator for levels 3–5 until a matching firmware release is available.
+**Check compatibility first.** The current beta installer supports API levels 1 through 5. Level 3 adds drawing, radio and transmit requests. Level 4 adds big apps. Level 5 adds flash-backed packages.
 
 Declare `api = 5` under `[package.metadata.clearwave]`. The [runtime guide](https://github.com/i12bp8/clearwave-apps/blob/main/radio-apps/sdk/RUNTIME.md) includes timing, storage and cleanup rules.
 
