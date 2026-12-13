@@ -11,13 +11,18 @@ use crate::board::{clear, set};
 use crate::regs::*;
 
 const CS: u32 = 1 << 3;
+const RXNE: u32 = 1;
+const TXE: u32 = 1 << 1;
+const BSY: u32 = 1 << 7;
+const WIP: u8 = 1;
+const WEL: u8 = 2;
 
 pub struct SpiFlash(());
 
 fn transfer(byte: u8) -> u8 {
-    while read(SPI2 + SPI_SR) & (1 << 1) == 0 {}
+    while read(SPI2 + SPI_SR) & TXE == 0 {}
     write8(SPI2 + SPI_DR, byte);
-    while read(SPI2 + SPI_SR) & 1 == 0 {}
+    while read(SPI2 + SPI_SR) & RXNE == 0 {}
     read8(SPI2 + SPI_DR)
 }
 
@@ -40,10 +45,10 @@ impl SpiFlash {
         write(SPI2 + SPI_CR1, cr1);
         write(SPI2 + SPI_CR1, cr1 | (1 << 6));
 
-        clear(GPIOA, CS);
-        transfer(0x9F);
-        let id = [transfer(0xFF), transfer(0xFF), transfer(0xFF)];
-        set(GPIOA, CS);
+        let id = select(|| {
+            transfer(0x9F);
+            [transfer(0xFF), transfer(0xFF), transfer(0xFF)]
+        })?;
         // No chip, or a stuck bus, reads as all zeros or all ones.
         let present = id != [0x00; 3] && id != [0xFF; 3];
         present.then_some(Self(()))
@@ -55,17 +60,18 @@ impl FlashRead for SpiFlash {
         if address >= 0x20_0000 || out.len() > 0x20_0000 - address as usize {
             return false;
         }
-        clear(GPIOA, CS);
-        transfer(0x03);
-        for byte in address.to_be_bytes()[1..].iter() {
-            transfer(*byte);
-        }
-        for slot in out.iter_mut() {
+        read_bytes(address, out)
+    }
+}
+
+fn read_bytes(address: u32, out: &mut [u8]) -> bool {
+    select(|| {
+        command(0x03, address);
+        for slot in out {
             *slot = transfer(0xFF);
         }
-        set(GPIOA, CS);
-        true
-    }
+    })
+    .is_some()
 }
 
 /// Channel edits: only ClearWave's two staging sectors and a configuration
@@ -76,7 +82,8 @@ fn edit_allowed(address: u32) -> bool {
     let sector = address & !0xFFF;
     sector == clearwave_storage::STAGE_DATA
         || sector == clearwave_storage::STAGE_INTENT
-        || (0..5).any(|bank| clearwave_storage::editable(clearwave_storage::bank_base(bank), sector))
+        || (0..5)
+            .any(|bank| clearwave_storage::editable(clearwave_storage::bank_base(bank), sector))
         || app_sector(sector)
 }
 
@@ -92,41 +99,40 @@ impl clearwave_storage::FlashWrite for SpiFlash {
         if address & 0xFFF != 0 || !edit_allowed(address) {
             return false;
         }
-        select(|| transfer(0x06));
-        select(|| command(0x20, address));
-        wait_ready()
+        erase_sector(address)
     }
 
     fn program(&mut self, address: u32, data: &[u8]) -> bool {
-        let page_end = (address | 0xFF) + 1;
-        if !edit_allowed(address) || data.is_empty() || address + data.len() as u32 > page_end {
-            return false;
-        }
-        select(|| transfer(0x06));
-        select(|| {
-            command(0x02, address);
-            for byte in data {
-                transfer(*byte);
-            }
-        });
-        wait_ready()
+        edit_allowed(address) && program_page(address, data)
     }
 }
 
 /// ClearWave's settings journal: two 4 KiB sectors in shared flash that Fusion
 /// v7.0.0 leaves unused (its map ends the boot logo at 0x11FFF and starts the
 /// RF log at 0x18000). Each sector holds one 256-byte copy. These two
-/// addresses are the only flash this firmware can erase or program.
+/// addresses are the only ones the journal can erase or program.
 pub const JOURNAL: [u32; 2] = [0x01_6000, 0x01_7000];
 
 /// Write access confined to [`JOURNAL`]. A failed operation is never retried.
 pub struct Journal(());
 
-fn select<R>(f: impl FnOnce() -> R) -> R {
+// SPI2 is full duplex. Drain any old replies with CS high so that the
+// status byte always belongs to the command we just clocked out.
+fn select<R>(f: impl FnOnce() -> R) -> Option<R> {
+    let mut remaining = 4;
+    while read(SPI2 + SPI_SR) & RXNE != 0 {
+        if remaining == 0 {
+            return None;
+        }
+        read8(SPI2 + SPI_DR);
+        remaining -= 1;
+    }
     clear(GPIOA, CS);
     let r = f();
+    // Keep CS low through the last clock edge, even if RXNE came first.
+    let idle = (0..256).any(|_| read(SPI2 + SPI_SR) & BSY == 0);
     set(GPIOA, CS);
-    r
+    idle.then_some(r)
 }
 
 fn command(op: u8, address: u32) {
@@ -136,22 +142,62 @@ fn command(op: u8, address: u32) {
     }
 }
 
-/// Poll the status register until the write-in-progress bit clears. Sector
-/// erase takes up to a few hundred milliseconds; give up after two seconds.
+fn status() -> Option<u8> {
+    select(|| {
+        transfer(0x05);
+        transfer(0xFF)
+    })
+}
+
+/// A completed program or erase also clears the write-enable latch.
 fn wait_ready() -> bool {
     let start = crate::board::millis();
     loop {
-        let status = select(|| {
-            transfer(0x05);
-            transfer(0xFF)
-        });
-        if status & 1 == 0 {
-            return true;
+        let Some(sr) = status() else { return false };
+        if sr & WIP == 0 {
+            return sr & WEL == 0;
         }
-        if crate::board::millis().wrapping_sub(start) > 2_000 {
+        if crate::board::millis().wrapping_sub(start) >= 2_000 {
             return false;
         }
+        crate::board::delay_us(10);
     }
+}
+
+fn write_enable() -> bool {
+    wait_ready()
+        && select(|| transfer(0x06)).is_some()
+        && status().is_some_and(|sr| sr & (WIP | WEL) == WEL)
+}
+
+fn erase_sector(address: u32) -> bool {
+    write_enable()
+        && select(|| command(0x20, address)).is_some()
+        && wait_ready()
+        && select(|| {
+            command(0x03, address);
+            (0..0x1000).all(|_| transfer(0xFF) == 0xFF)
+        }) == Some(true)
+}
+
+fn program_page(address: u32, data: &[u8]) -> bool {
+    if data.is_empty() || data.len() > 256 - (address as usize & 255) || !write_enable() {
+        return false;
+    }
+    select(|| {
+        command(0x02, address);
+        for &byte in data {
+            transfer(byte);
+        }
+    })
+    .is_some()
+        && wait_ready()
+        // The chip may silently ignore a command. Compare in place before
+        // advancing the caller's offset, without a second page on the stack.
+        && select(|| {
+            command(0x03, address);
+            data.iter().all(|&byte| transfer(0xFF) == byte)
+        }) == Some(true)
 }
 
 /// True when a journal sector is blank or holds a ClearWave record (possibly
@@ -174,7 +220,7 @@ fn ours(base: u32) -> bool {
             }
         }
         true
-    })
+    }) == Some(true)
 }
 
 impl Journal {
@@ -187,13 +233,10 @@ impl Journal {
 impl clearwave_ui::preferences::Pages for Journal {
     fn read(&self, index: usize) -> clearwave_ui::preferences::Page {
         let mut page = [0xFF; 256];
-        if let Some(&base) = JOURNAL.get(index) {
-            select(|| {
-                command(0x03, base);
-                for slot in page.iter_mut() {
-                    *slot = transfer(0xFF);
-                }
-            });
+        if let Some(&base) = JOURNAL.get(index)
+            && !read_bytes(base, &mut page)
+        {
+            page.fill(0xFF);
         }
         page
     }
@@ -202,22 +245,6 @@ impl clearwave_ui::preferences::Pages for Journal {
         let Some(&base) = JOURNAL.get(index) else {
             return false;
         };
-        if !ours(base) {
-            return false;
-        }
-        // Write enable, 4 KiB sector erase, write enable, 256-byte page program.
-        select(|| transfer(0x06));
-        select(|| command(0x20, base));
-        if !wait_ready() {
-            return false;
-        }
-        select(|| transfer(0x06));
-        select(|| {
-            command(0x02, base);
-            for byte in page {
-                transfer(*byte);
-            }
-        });
-        wait_ready()
+        ours(base) && erase_sector(base) && program_page(base, page)
     }
 }

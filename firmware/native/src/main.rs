@@ -760,6 +760,11 @@ mod app {
                                             // Confirmed in Lab: no review on the radio. Choose
                                             // and erase the slot now; the radio shows progress.
                                             let code = offer.approve(storage);
+                                            // The old header may already be gone, even if
+                                            // the next erase or a data block fails.
+                                            if update {
+                                                capacity = ui.refresh_installed(|apps| crate::installed::scan(storage, apps));
+                                            }
                                             if code == status::READY {
                                                 ui.install_progress(0, offer.total());
                                                 install = Some(offer);

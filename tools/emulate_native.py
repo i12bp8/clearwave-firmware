@@ -92,7 +92,9 @@ class Radio:
         self.selected = self.clock = False
         self.bits = self.word = 0
         self.command = bytearray()
-        self.reply = 0xff
+        self.spi_rx = bytearray()
+        self.busy_polls = 0
+        self.ignore_once = None  # opcode of a silently dropped flash operation
         self.reads = set()
         self.write_enabled = False
         self.erases = []
@@ -184,26 +186,35 @@ class Radio:
                 raise RuntimeError(f"forbidden flash command {value:#x}")
             self.command.append(value)
             n = len(self.command)
-            self.reply = 0xff
+            reply = 0xff
             if self.flash is not None:
                 if self.command[0] == 0x9F:
                     if 2 <= n <= 4:
-                        self.reply = (0x85, 0x60, 0x15)[n - 2]
+                        reply = (0x85, 0x60, 0x15)[n - 2]
                 elif self.command[0] == 0x05:
-                    self.reply = 0  # never busy: erase and program complete at chip select
+                    reply = int(self.busy_polls > 0) | (int(self.write_enabled) << 1)
                 elif self.command[0] in (0x06, 0x20, 0x02):
                     pass
                 elif n > 4:
                     offset = int.from_bytes(self.command[1:4], "big") + n - 5
                     self.reads.add(offset)
-                    self.reply = self.flash[offset]
+                    reply = self.flash[offset]
+            self.spi_rx.append(reply)
         elif address == SPI1 + 0x0C:
             self.lcd_byte(value & 0xFF)
 
     def finish_flash_command(self):
         op = self.command[0]
+        if op == 0x05:
+            self.busy_polls = max(0, self.busy_polls - 1)
+            return
+        if self.busy_polls:
+            self.violations.append(f"flash command {op:#x} while busy")
+            return
         if op == 0x06:
-            self.write_enabled = len(self.command) == 1
+            self.write_enabled = len(self.command) == 1 and self.ignore_once != op
+            if self.ignore_once == op:
+                self.ignore_once = None
             return
         if op not in (0x20, 0x02):
             return
@@ -229,6 +240,10 @@ class Radio:
             return
         if channel_area or sector in STAGING:
             self.edit_writes.append(sector)
+        if self.ignore_once == op:
+            self.ignore_once = None
+            return
+        self.busy_polls = 2
         if op == 0x20:
             if address & 0xFFF or len(self.command) != 4:
                 self.violations.append(f"misaligned sector erase at {address:#x}")
@@ -374,8 +389,10 @@ class Radio:
             shift = 16 - 8 * (len(frame) - 2) - len(self.i2c["bits"])
             uc.mem_write(address, struct.pack("<I", ((word >> shift) & 1) << 6))
         elif address == SPI2 + 0x0C:
-            uc.mem_write(address, bytes([self.reply]))
-        elif address in (SPI1 + 0x08, SPI2 + 0x08):
+            uc.mem_write(address, bytes([self.spi_rx.pop(0)]))
+        elif address == SPI2 + 0x08:
+            uc.mem_write(address, struct.pack("<I", 2 | bool(self.spi_rx)))  # TXE, RXNE
+        elif address == SPI1 + 0x08:
             uc.mem_write(address, struct.pack("<I", 0x3))  # TXE | RXNE
         elif address == ADC1 + 0x08:  # CR2: calibration completes at once
             cr2 = struct.unpack("<I", uc.mem_read(address, 4))[0]
@@ -553,6 +570,9 @@ def check_installed_apps(args, image, shots, idle):
     shots["app_install"] = radio.screen()
     for offset in range(0, len(stream), 128):
         chunk = stream[offset:offset + 128]
+        if offset == 128:
+            radio.spi_rx.extend(b"\x00\xff")  # residual replies before the next write
+            radio.busy_polls = 3
         reply = send(0x7c11, struct.pack("<HBB", offset, len(chunk), 0) + chunk, 2_000_000)
         assert reply == [(0x7c92, bytes([3]) + struct.pack("<H", offset + len(chunk)))], reply
     shots["app_receiving"] = radio.screen()
@@ -617,6 +637,11 @@ def check_installed_apps(args, image, shots, idle):
     assert not radio.erases and not radio.programs
     assert send(0x7c10, title(63)) == [(0x7c90, bytes(3)), (0x7c91, bytes([3,0,0]))]
     assert radio.erases == [0x180000, 0x181000] and not radio.programs, [hex(e) for e in radio.erases]
+    radio.ignore_once = 0x02
+    first = struct.pack("<HBB", 0, 128, 0) + stream[:128]
+    assert send(0x7c11, first) == [(0x7c92, bytes([6, 0, 0]))]
+    assert send(0x7c13, bytes([62])) == [(0x7c94, bytes([63, 64, 62, 1]) + title(62)[32:48])], "stale title after failed update"
+    assert not radio.violations, radio.violations
     print("App install confirmed in Lab, Fusion slot protection, launch, tuning and CRC refusal passed.")
 
     # A stalled install gives up on its own, a resent block is accepted without
@@ -633,7 +658,6 @@ def check_installed_apps(args, image, shots, idle):
     assert send(0x7c13, b"\0") == [(0x7c94, bytes([0, 64, 0, 0]))]
     assert flash[0x102000:0x102040] == b"\xff" * 64, "a stalled install left a header"
     assert send(0x7c10, header, 5_000_000) == [(0x7c90, bytes(3)), (0x7c91, bytes([3, 0, 0]))], "radio stayed busy"
-    first = struct.pack("<HBB", 0, 128, 0) + stream[:128]
     assert send(0x7c11, first, 2_000_000) == [(0x7c92, bytes([3]) + struct.pack("<H", 128))]
     programs = len(radio.programs)
     assert send(0x7c11, first, 2_000_000) == [(0x7c92, bytes([3]) + struct.pack("<H", 128))], "resent block refused"
@@ -646,6 +670,33 @@ def check_installed_apps(args, image, shots, idle):
     assert send(0x7c10, header, 5_000_000)[0] == (0x7c90, bytes(3)), "radio stayed busy after EXIT"
     assert not radio.violations, radio.violations
     print("A stalled install gives up, a resent block is not rewritten and EXIT cancels; no header is left.")
+
+    # Simulate lost commands even though status returns to ready. The second
+    # half of a page must never be acknowledged if it stayed erased.
+    second = struct.pack("<HBB", 128, 128, 0) + stream[128:256]
+    for op in (0x02, 0x06):
+        assert send(0x7c11, first, 2_000_000) == [(0x7c92, bytes([3, 128, 0]))]
+        radio.ignore_once = op
+        before = len(radio.programs)
+        got = send(0x7c11, second, 2_000_000)
+        assert got == [(0x7c92, bytes([6, 128, 0]))], got
+        assert radio.ignore_once is None and len(radio.programs) == before
+        assert flash[0x103080:0x103100] == b"\xff" * 128
+        assert flash[0x102000:0x102040] == b"\xff" * 64
+        assert send(0x7c11, second) == [], "continued a failed install"
+        wait(2)
+        if op == 0x02:
+            assert send(0x7c10, header, 5_000_000)[-1] == (0x7c91, bytes([3, 0, 0]))
+    # A nonblank byte at the end of the header sector must stop the install
+    # before the code sector is erased.
+    flash[0x102fff] = 0
+    radio.ignore_once = 0x20
+    before = len(radio.erases)
+    assert send(0x7c10, header, 5_000_000)[-1] == (0x7c91, bytes([6, 0, 0]))
+    assert radio.ignore_once is None and len(radio.erases) == before
+    assert flash[0x103000:0x103080] == stream[:128]
+    assert not radio.violations, radio.violations
+    print("Dropped program, write enable and erase each stop the install without a retry.")
 
     # Removal: the slot map names each app, only the owner's M erases, and
     # unrecognised data is never offered.
