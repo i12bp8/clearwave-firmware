@@ -6,7 +6,7 @@ ClearWave is independent Rust firmware by i12bp8. The original interface, pixel 
 
 ClearWave is built on the research of **[F4HWN Fusion](https://github.com/armel/uv-k1-k5v3-firmware-custom/tree/v7.0.0)** by Armel F4HWN, muzkr and the Fusion contributors. Fusion in turn builds on earlier Quansheng work by Dual Tachyon, Egzumer, OneOfEleven and fagci. Their published sources made it possible to study the board, radio controls, settings formats and display timing. In particular:
 
-- ClearWave keeps Fusion 7.0.0's memory and flash layout: channel records, names, attributes, scan lists, VFOs, the settings block, banks, the calibration location and the overlay-app slots.
+- ClearWave stores its data in Fusion 7.0.0's memory and flash format: channel records, names, attributes, scan lists, VFOs, the settings block, banks, the calibration location and the app slots. First-start setup erases the contents (calibration stays); the shared format is what lets channel lists saved from Fusion be imported afterwards.
 - The cable protocol (identity, logical reads and writes, reset) and screen mirroring follow Fusion's UART and K5Viewer handlers. CHIRP programs ClearWave with Fusion's own [CHIRP driver](https://github.com/armel/uv-k1-k5v3-firmware-custom/releases/tag/v7.0.0) (GPL), which `tools/clearwave_chirp.py` downloads from Fusion's release rather than copying.
 - Armel's [UV Studio](https://github.com/armel/armel.github.io/tree/main/uvstudio) informed the browser installer, backups and the stock-firmware map.
 - Fusion 7.0.0 is the reference for menu defaults, keypad behaviour and transmit options such as F Lock, power levels and time limits, and the documented recovery firmware.
