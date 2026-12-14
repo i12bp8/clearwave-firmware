@@ -39,3 +39,5 @@ sha256sum "$out"
 "$python" tools/emulate_native.py "$out" "$elf" --save target/native-screens "$@"
 # Fusion's own CHIRP driver against this image (skipped without the local reference copy).
 "$python" tools/check_chirp.py "$out" "$elf"
+# ClearWave's own CHIRP driver against this image (skipped without CHIRP installed).
+"$python" tools/check_chirp_driver.py "$out" "$elf"
