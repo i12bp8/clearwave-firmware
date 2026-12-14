@@ -15,7 +15,7 @@ You need a desktop computer with Chrome or Edge, a compatible programming cable,
 **Start in Firmware.** Remote needs a radio running ClearWave. You can browse apps and use the simulator while you check compatibility.
 
 1. Verify the board, processor, storage layout and original bootloader (7.00.07) independently. The intended target is the **UV-K5(8) V3 with a PY32F071**. A model name or USB cable alone cannot confirm a match. If in doubt, stay in the simulator.
-2. Read the [release notes](https://github.com/i12bp8/clearwave-firmware/releases/tag/v0.1.0-beta.11) and [hardware checklist](https://github.com/i12bp8/clearwave-firmware/blob/main/HARDWARE_SAFETY.md). Hardware testing is limited. A failed install can leave your radio unusable.
+2. Read the [release notes](https://github.com/i12bp8/clearwave-firmware/releases/tag/v0.1.0-beta.12) and [hardware checklist](https://github.com/i12bp8/clearwave-firmware/blob/main/HARDWARE_SAFETY.md). Hardware testing is limited. A failed install can leave your radio unusable.
 3. Use receive-only operation and turn off voice activation (VOX) before connecting. Before any write, verify recovery with the original bootloader and a known-good matching recovery image. Keep two independent backups from this unit and compare calibration. A saved configuration alone cannot restore firmware.
 4. Open [Firmware](https://i12bp8.github.io/clearwave-site/lab/#firmware) in a desktop browser with Web Serial. Read and download a backup or supply a verified earlier backup for this exact radio. If you cannot do either, stop.
    Download your backup before continuing. Save the separate calibration file too. Calibration contains the factory adjustments for this particular radio.

@@ -1,5 +1,3 @@
-**API 5 firmware** · [Try Pulse](https://i12bp8.github.io/clearwave-site/?demo=pulse) · [SDK guide](https://github.com/i12bp8/clearwave-apps/blob/main/radio-apps/sdk/RUNTIME.md). The current beta ships the API 5 runtime.
-
 <a href="https://i12bp8.github.io/clearwave-site/"><img width="100%" alt="ClearWave firmware for the Quansheng UV-K5(8) V3" src="cover.svg"></a>
 
 <p align="center">
@@ -17,29 +15,31 @@
   <sub><a href="https://i12bp8.github.io/clearwave-site/docs.html">Guide</a> &nbsp; · &nbsp; <a href="https://i12bp8.github.io/clearwave-site/lab/">Radio Lab</a> &nbsp; · &nbsp; <a href="https://github.com/i12bp8/clearwave-apps">Apps</a> &nbsp; · &nbsp; <a href="https://github.com/i12bp8/clearwave-firmware/releases">Beta downloads</a></sub>
 </p>
 
-> [!CAUTION]
-> **Only transmit where your licence allows it.** You alone are responsible for every
-> transmission made with this firmware. Transmit only on the frequencies, power levels
-> and modes that your amateur radio licence, or a licence-free service such as PMR446,
-> permits in your country. Unlocking bands, raising power or changing band profiles
-> does not make a transmission legal. Unlicensed transmission can interfere with
-> emergency, aviation and maritime services and can lead to fines or confiscation of
-> equipment. When in doubt, stay on the receive-only build. See the
-> [transmit guide](https://github.com/i12bp8/clearwave-firmware/blob/main/docs/transmit.md).
+ClearWave is an experimental Rust firmware for one radio board. The base firmware handles tuning, memories and scanning. Add native apps individually through Radio Lab, or try them in a browser before you touch the radio.
 
-## Take it for a spin
+## Try it in a minute
 
-Open the simulator and press **✱ 2 1 M** to tune to Lookout. Press **M 4** to
-scan, then turn the simulated signal down to watch the radio move on.
-You can try the keypad, menus and display without a cable.
+| Open the simulator | What to try |
+| --- | --- |
+| [Spectrum](https://i12bp8.github.io/clearwave-site/?demo=spectrum) | Press **M**, select **Show waterfall** and press **M** again. Use the arrows to move across 128 sampled channels. |
+| [FM Radio](https://i12bp8.github.io/clearwave-site/?demo=fm-radio) | Tune with the arrows and try saving a favorite. |
+| [Radio controls](https://i12bp8.github.io/clearwave-site/) | Press **✱** to browse channels. Try **M 4** to scan and **M 5** to open Apps. |
 
-| On the radio | Shortcut | What to try |
+The browser runs the same app packages on an emulated Cortex-M0+ with generated signals. FM Radio and Spectrum have also been tried on physical hardware. The current [catalog](https://i12bp8.github.io/clearwave-site/lab/#apps) tracks the exact tested builds.
+
+## How apps fit in RAM
+
+Classic apps launch immediately. Larger apps temporarily restart the radio in app mode to make more RAM available. Both use a single 8 KiB storage slot.
+
+| | Classic | Big |
 | --- | --- | --- |
-| Channels | `✱` | Browse memories and switch between stations |
-| Apps | `M 5` | Open your personal library or find the Lab prompt |
-| Channel bank | `M 6` | Preview a bank |
+| Code and assets | 4,092 bytes of code and up to 4,000 bytes of assets | Up to 8,093 bytes combined |
+| RAM image | 4 KiB window | Up to 9 KiB including zero-initialized data |
+| Example | [FM Radio](https://github.com/i12bp8/clearwave-apps/tree/main/radio-apps/fm-radio) | [Spectrum](https://github.com/i12bp8/clearwave-apps/tree/main/radio-apps/spectrum) |
 
-[Keypad reference](docs/front-panel.md) · [Scanning guide](docs/scanning.md) · [Build an app](docs/apps.md)
+Spectrum 0.2.1 uses 5,388 bytes of code and constants. Its waterfall and peak history stay in RAM. The [Rust SDK](https://github.com/i12bp8/clearwave-apps) exposes the display, keypad, receiver and audio sampling. API 5 adds profiling, files and switching between installed modules. Native apps have full device access. Only install code you trust.
+
+[Build your first app](docs/apps.md) · [Read the memory benchmarks](BENCHMARKS.md) · [Explore the keypad](docs/front-panel.md)
 
 ## Experimental beta
 
@@ -54,30 +54,35 @@ or [check compatibility](docs/lab.md). The default image is **receive-only**.
 Individual owners have tested reception. RF output and recovery still require independent verification. Read the [transmit guide](docs/transmit.md) before considering
 the optional build.
 
-## Make it yours
+The target is the **UV-K5(8) V3 with a PY32F071 and factory bootloader 7.00.07**. First setup clears channels, settings and apps. [Review the installer checks](https://i12bp8.github.io/clearwave-site/lab/#firmware) before connecting.
 
-Start a script in [Radio Lab](https://i12bp8.github.io/clearwave-site/lab/#create)
-or see [the app SDK](https://github.com/i12bp8/clearwave-apps).
-Add [FM Radio](docs/install-apps.md) through Lab. The library starts empty and has room for up to 64 installed apps. Use **M 6** for channel banks.
-The SDK provides receive operations only. Native code has full device access.
+> [!CAUTION]
+> **Only transmit where your licence allows it.** You alone are responsible for every
+> transmission made with this firmware. Transmit only on the frequencies, power levels
+> and modes that your amateur radio licence, or a licence-free service such as PMR446,
+> permits in your country. Unlocking bands, raising power or changing band profiles
+> does not make a transmission legal. Unlicensed transmission can interfere with
+> emergency, aviation and maritime services and can lead to fines or confiscation of
+> equipment. When in doubt, stay on the receive-only build. See the
+> [transmit guide](https://github.com/i12bp8/clearwave-firmware/blob/main/docs/transmit.md).
 
-<details>
-<summary><strong>Build and test locally</strong></summary>
+## Build and test locally
 
 Install Rust 1.92.0 with the thumbv6m-none-eabi and wasm32-unknown-unknown targets,
 GNU Arm binutils, Python 3.11+, pyelftools 0.32 and Unicorn 2.1.4.
 
 ```sh
+git clone https://github.com/i12bp8/clearwave-apps.git app-fixtures
+git -C app-fixtures checkout --detach c456326cecbc77dbd048e38c5855894efa766a6b
+bash app-fixtures/tools/build_apps.sh
+mkdir -p target/app-candidates
+cp app-fixtures/target/app-candidates/*.cwa target/app-candidates/
 cargo test --locked --offline --workspace --exclude clearwave-native
 python3 -m unittest discover -s tests
 bash tools/build_native.sh
 ```
 
-Both images run in a virtual radio. The installable-app integration check also
-needs the Signal Meter fixture from clearwave-apps at `target/app-candidates/signal-meter.cwa`. See [Contributing](CONTRIBUTING.md)
-for test expectations and [source notices](THIRD_PARTY_NOTICES.md) for attribution.
-
-</details>
+Both images boot in a virtual radio. The separate checkout matches the [CI fixtures](.github/workflows/check.yml), including historical packages used by the tests. For published apps use the [current catalog](https://i12bp8.github.io/clearwave-site/lab/#apps).
 
 <details>
 <summary><strong>How release checks work</strong></summary>
@@ -89,6 +94,10 @@ GitHub release. Mark all betas as pre-releases. The site consumes published rele
 backup or a reference checkout.
 
 </details>
+
+## Credits
+
+Thanks to Armel F4HWN, muzkr and the [Fusion contributors](https://github.com/armel/uv-k1-k5v3-firmware-custom) for publishing their work on this hardware. ClearWave has its own Rust drivers, UI and package format. Fusion overlay files are incompatible with ClearWave. See [sources and acknowledgements](THIRD_PARTY_NOTICES.md).
 
 ## Contributing
 

@@ -1,10 +1,17 @@
 # Building a ClearWave app
 
-A ClearWave app is a small native Rust program. It gets the keypad, the 128 × 64 display, the receiver, the audio sampler, the broadcast FM chip and a little storage. You build it on your computer, try it in the browser simulator, then install it on your radio from Radio Lab.
+Write a Rust app on your computer, test it in the simulator, then install it on a compatible radio. Native apps have full access to the hardware. Only install code you trust.
+
+## From idea to radio
+
+1. **Get the SDK.** Download it from [Create](https://i12bp8.github.io/clearwave-site/lab/#create). You need the pinned Rust toolchain with the `thumbv6m-none-eabi` target and GNU Arm binutils.
+2. **Start a project.** From the SDK root, run `python3 tools/clearapp.py new Laps --github YOUR_LOGIN`. This creates `radio-apps/laps` with a working starter.
+3. **Build.** Run `cargo generate-lockfile --offline` inside `radio-apps`, then `bash tools/build_apps.sh` from the root. Packages land in `target/app-candidates/`.
+4. **Run it in the browser.** In Radio Lab, open **Apps → Test a local app**, choose your `.cwa` and select **Run in simulator**. The simulator runs the exact package on an emulated Cortex-M0+ with the same API. No cable or radio needed.
+5. **Try it on your radio.** Connect a radio running ClearWave and select **Install for testing**. Confirm on the keypad. A matching name replaces the earlier version.
+6. **Share it.** Open a pull request on [clearwave-apps](https://github.com/i12bp8/clearwave-apps). Merged apps appear in Lab and the simulator after a successful site build. The Tested label applies to an exact package reviewed after hardware testing.
 
 ## API 5
-
-[Run Pulse in the simulator](https://i12bp8.github.io/clearwave-site/?demo=pulse). Press **1** to inspect stack headroom and overruns, **M** to send the measurement to Pulse.Log, **M** again to save, then **2** to return. Reloading the page clears the simulated files. Pulse measures a generated tone when the simulated receiver hears the station at 145.525 MHz.
 
 **Check compatibility first.** The current beta installer supports API levels 1 through 5. Level 3 adds drawing, radio and transmit requests. Level 4 adds big apps. Level 5 adds flash-backed packages.
 
@@ -171,7 +178,7 @@ Add `big = true` under `[package.metadata.clearwave]` and the app becomes a big 
 | Stack | about 2–4 KB | what the image leaves, at least 2 KB |
 | Starts | at once | after a quick restart |
 
-Static variables work as in any Rust program, so a big app can keep a waterfall history, a decoder state machine or a game level in memory. Band Scope, the example big app, keeps 3 KB of waterfall and peak-hold history. The radio checks the image against the stack it has and shows *App Damaged* rather than start an app that would not fit.
+Static variables work as in any Rust program, so a big app can keep a waterfall history, a decoder state machine or a game level in memory. See [Spectrum](https://github.com/i12bp8/clearwave-apps/tree/main/radio-apps/spectrum) for a working big app. The radio checks the image against the stack it has and shows *App Damaged* rather than start an app that would not fit.
 
 ## Fitting in 4 KB
 
