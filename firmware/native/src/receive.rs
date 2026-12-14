@@ -212,7 +212,7 @@ pub struct Receiver {
     rx_gpio: u16,
     /// The chip's squelch says a signal is present.
     signal: bool,
-    probe_at: u32,
+    probed: bool,
 }
 
 impl Receiver {
@@ -255,7 +255,10 @@ impl Receiver {
         send(0x2f, r2f);
         send(0x54, r54);
         send(0x55, r55);
-        send(0x43, if narrow { 0x4048 } else { 0x3028 });
+        // Fusion 7 BK4829 FM receive filters. TX retains its own bandwidth.
+        send(0x43, if !narrow { 0x3028 } else if sound.narrower && !am && !usb {
+            0x2058
+        } else { 0x4048 });
         // Sub-audio detector in CTCSS mode with the 55 Hz tail reference, as
         // Fusion configures untoned channels. Detection only: the transmitter
         // stays disabled in register 0x30. 0x07 words: 55.0 Hz x 20.6488,
@@ -287,7 +290,7 @@ impl Receiver {
             thresholds: squelch,
             rx_gpio,
             signal: false,
-            probe_at: now,
+            probed: false,
         }
     }
 
@@ -351,13 +354,13 @@ impl Receiver {
     /// Fast-scan probe (Fusion's FAST pre-check): let the glitch indicator
     /// settle, discard the first RSSI read after tuning, then ask whether the
     /// level is within 4 dB of the squelch threshold. False means quiet.
-    pub fn likely_signal(&mut self, now: u32) -> bool {
-        // Keep a candidate until the next probe interval. Quiet positions
-        // still advance immediately and the full squelch poll stays due.
-        if now.wrapping_sub(self.probe_at) < 3 {
+    pub fn likely_signal(&mut self) -> bool {
+        // The caller waits for settling. Once a candidate passes, let the
+        // full squelch and tone checks decide, even if RSSI briefly dips.
+        if self.probed {
             return true;
         }
-        self.probe_at = now;
+        self.probed = true;
         for _ in 0..50 {
             if sample(0x63) & 0xff < 200 {
                 break;

@@ -1,5 +1,7 @@
 # Find a signal
 
+![Emulated LCD showing a scan, list entry and a received CTCSS tone](scan-preview.png)
+
 Press the upper side key twice to scan again with your last choice. In the simulator press **S** twice. Use **M** then **4** to choose a different scan.
 
 | Choose | What happens when you press M |
@@ -14,6 +16,19 @@ Press the upper side key twice to scan again with your last choice. In the simul
 From home press **✱**, highlight a channel and press the upper side key to pin it. Repeat for other stations. Press **EXIT**, **M**, **4**. Highlight Channels and press **✱**. Pick Favorites with the arrows and press **M** twice. The number beside each list counts assigned channels.
 
 During a channel scan, **1** switches to the next populated list and clears temporary skips. Press **0** to undo the most recent skip before switching lists.
+
+## Jump to a list while scanning
+
+During a channel scan press **2**, then two digits. For example, **2 0 7** selects list 7. The bottom line shows the digits as you enter them. Press **EXIT** to cancel entry and keep scanning.
+
+| Digits | List |
+| --- | --- |
+| 00 | All eligible channels |
+| 01–24 | A numbered list |
+| 25 | Mix |
+| 26 | Favorites |
+
+Switching lists clears temporary skips. An empty or invalid list leaves the current scan and skips intact. While listening, the signal meter replaces the progress line and a detected CTCSS tone or DCS code replaces the channel label.
 
 ## Stay or move on
 

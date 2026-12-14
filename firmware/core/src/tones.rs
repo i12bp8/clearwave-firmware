@@ -109,9 +109,9 @@ impl ToneDetector {
     pub fn update(&mut self, reg68: u16, reg69: u16, reg6a: u16) -> bool {
         let before = self.heard;
         if reg69 & 0x8000 == 0 {
+            self.candidate = None;
             let word = u32::from(reg69 & 0xFFF) << 12 | u32::from(reg6a & 0xFFF);
             if let Some(tone) = dcs_from_word(word) {
-                self.candidate = None;
                 self.heard = Some(tone);
             }
         } else if reg68 & 0x8000 == 0 {
@@ -123,6 +123,8 @@ impl ToneDetector {
                 }
                 other => self.candidate = other,
             }
+        } else {
+            self.candidate = None;
         }
         before != self.heard
     }
@@ -210,6 +212,20 @@ mod tests {
         assert_eq!(ctcss_nearest(3000), None);
         assert!(d.reset());
         assert!(!d.reset());
+    }
+
+    #[test]
+    fn interrupted_ctcss_samples_do_not_open_tone_squelch() {
+        let none = 0x8000;
+        for gap in [(none, none, 0), (none, 0x123, 0x456)] {
+            let mut d = ToneDetector::new();
+            assert!(!d.update(raw_tone(885), none, 0));
+            assert!(!d.update(gap.0, gap.1, gap.2));
+            assert!(!d.update(raw_tone(885), none, 0));
+            assert_eq!(d.heard(), None);
+            assert!(d.update(raw_tone(885), none, 0));
+            assert_eq!(d.heard(), Some(Tone::Ctcss(885)));
+        }
     }
 
     #[test]

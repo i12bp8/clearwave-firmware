@@ -37,3 +37,5 @@ arm-none-eabi-objcopy -O binary "$elf" "$out"
 arm-none-eabi-size "$elf"
 sha256sum "$out"
 "$python" tools/emulate_native.py "$out" "$elf" --save target/native-screens "$@"
+# Fusion's own CHIRP driver against this image (skipped without the local reference copy).
+"$python" tools/check_chirp.py "$out" "$elf"

@@ -55,6 +55,62 @@ mod app {
     const BATTERY_MS: u32 = 2_000;
     /// Settings reach flash this long after the last key press, like Fusion.
     const SAVE_IDLE_MS: u32 = 2_000;
+    /// How long CHIRP's first block waits for the owner. CHIRP gives up at 6 s.
+    const CHIRP_WAIT_MS: u32 = 5_500;
+    /// A finished import restarts this long after the last block unless CHIRP
+    /// asks sooner. Settings are saved before.
+    const RESTART_MS: u32 = 3_000;
+
+    /// One CHIRP block, in order from zero. After the last block the settings
+    /// ClearWave uses are applied from the written block and saved, and the
+    /// radio restarts so every part of the radio reads the new memory.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn import_block(
+        storage: &mut Storage<SpiFlash>,
+        port: &mut crate::uart::Uart,
+        ui: &mut Ui,
+        squelch: &mut u8,
+        journal: &mut Option<Journal>,
+        offset: u16,
+        data: &[u8],
+        next_block: &mut u16,
+        import_started: &mut bool,
+        uploading: &mut bool,
+        restart_at: &mut Option<u32>,
+        now: u32,
+    ) {
+        use clearwave_ui::chirp::{SETTINGS, SETTINGS_END, SETTINGS_LEN};
+        use clearwave_ui::serial::{MAX_READ, encode};
+        let mut ok = offset == *next_block && storage.import_block(offset, data);
+        let done = ok && offset + data.len() as u16 == SETTINGS_END;
+        *import_started = true;
+        if done {
+            // The final ACK tells CHIRP it can reset the radio. Do not send
+            // it until the journal has verified the settings used at boot.
+            let mut block = [0u8; SETTINGS_LEN];
+            ok = if let Some(pages) = journal
+                && storage.read_logical(SETTINGS, &mut block)
+            {
+                *squelch = ui.chirp_apply(&block, *squelch).squelch;
+                ui.save_preferences(pages, &*storage, *squelch) != Save::Failed
+            } else {
+                false
+            };
+            if ok {
+                *restart_at = Some(now.wrapping_add(RESTART_MS));
+            }
+        }
+        if ok {
+            *next_block = offset + data.len() as u16;
+            let mut out = [0u8; MAX_READ + 16];
+            let [lo, hi] = offset.to_le_bytes();
+            let n = encode(0x051e, &[lo, hi, 0, 0], &mut out);
+            port.send(&out[..n]);
+        }
+        ui.cable_result(ok, done);
+        *uploading = ok && !done;
+    }
 
     /// Exposed for the emulator: completed and failed settings saves.
     #[unsafe(no_mangle)]
@@ -508,6 +564,24 @@ mod app {
         }
     }
 
+    /// The cable checker's key code: the remote-key numbering plus PTT.
+    fn key_code(button: Option<Button>) -> u8 {
+        use clearwave_ui::serial::{KEY_NONE, KEY_PTT};
+        match button {
+            None => KEY_NONE,
+            Some(Button::Menu) => 0,
+            Some(Button::Exit) => 1,
+            Some(Button::Up) => 2,
+            Some(Button::Down) => 3,
+            Some(Button::Digit(d)) => 4 + d,
+            Some(Button::Star) => 14,
+            Some(Button::Side1) => 15,
+            Some(Button::F) => 16,
+            Some(Button::Side2) => 17,
+            Some(Button::Ptt) => KEY_PTT,
+        }
+    }
+
     fn to_key(button: Button) -> Option<Key> {
         Some(match button {
             Button::Menu => Key::Menu,
@@ -601,8 +675,16 @@ mod app {
         let mut history_changed = false;
         let mut saved_at = board::millis();
         let mut mirror = clearwave_ui::serial::Mirror::new();
+        let mut art_crc = 0u32;
+        let mut art_page = 0u8;
         let mut uploading = false;
         let mut import_started = false;
+        // CHIRP identified itself and may ask the owner to allow an upload.
+        let mut chirp_ok = false;
+        // CHIRP's first block, held unanswered while the owner decides.
+        let mut chirp_first: Option<(u8, [u8; clearwave_ui::serial::MAX_READ], u32)> = None;
+        // A finished import restarts the radio on CHIRP's reset or shortly after.
+        let mut restart_at: Option<u32> = None;
         let boot_bank = radio.catalog().active_bank();
         let mut next_block = 0u16;
         let mut serial = radio.storage.as_ref().map(|_| crate::uart::Uart::open());
@@ -671,6 +753,7 @@ mod app {
         let mut saver = clearwave_ui::saver::Saver::new();
         let mut rx_asleep = false;
         let mut swallow = skipped;
+        let mut contrast = 10;
         let mut brightness = 10;
         let mut last_input = board::millis();
         let mut last_rx_light = last_input;
@@ -682,9 +765,16 @@ mod app {
         // selected for local transmission or for a journal save.
         // A key pressed in Radio Lab, handled like the keypad on the next pass.
         let mut remote_key: Option<clearwave_ui::Key> = None;
+        // Physical keys for the cable checker: held now, last press, count.
+        let mut key_held = clearwave_ui::serial::KEY_NONE;
+        let mut key_last = clearwave_ui::serial::KEY_NONE;
+        let mut key_count = 0u8;
 
         loop {
             let now = board::millis();
+            if restart_at.is_some_and(|at| now.wrapping_sub(at) < 0x8000_0000) {
+                board::restart();
+            }
             if now != last_tick {
                 last_tick = now;
                 dirty |= ui.tick(now);
@@ -721,6 +811,82 @@ mod app {
                     link_seen = now;
                     let mut out = [0u8; MAX_READ + 16];
                     match request {
+                        Some(Request::LogPage(page)) if !ui.locked() && set_up => {
+                            let mut data = [0; 84];
+                            ui.log_page(page, &mut data);
+                            let n = encode(0x7c9f, &data, &mut out);
+                            port.send(&out[..n]);
+                        }
+                        Some(Request::ArtRead(page)) => {
+                            let mut data = [0u8; 130];
+                            data[1] = page;
+                            if display.staging || install.is_some() || !set_up || import_started
+                                || storage.layout() != clearwave_storage::Layout::Fusion
+                            {
+                                data[0] = 1;
+                            } else {
+                                if !crate::flash::boot_art(&mut display.shown) {
+                                    crate::logo::unpack(&mut display.shown);
+                                }
+                                let start = usize::from(page) * 128;
+                                data[2..].copy_from_slice(&display.shown[start..start + 128]);
+                                // SAFETY: this loop owns the LCD and the framebuffer.
+                                let frame = unsafe { &*core::ptr::addr_of!(CW_FRAME) };
+                                display.shown.copy_from_slice(frame.pages());
+                            }
+                            let n = encode(0x7c9e, &data, &mut out);
+                            port.send(&out[..n]);
+                        }
+                        Some(Request::ArtBegin(crc)) => {
+                            let ok = set_up && !import_started && install.is_none()
+                                && !display.staging && chirp_first.is_none()
+                                && storage.layout() == clearwave_storage::Layout::Fusion
+                                && ui.art_begin();
+                            if ok {
+                                display.staging = true;
+                                art_page = 0;
+                                art_crc = crc;
+                                dirty = true;
+                                last_input = now;
+                            }
+                            let n = encode(0x7c9b, &[u8::from(!ok)], &mut out);
+                            port.send(&out[..n]);
+                        }
+                        Some(Request::ArtPage(page, data)) => {
+                            let mut ok = display.staging && ui.cable_state() == Some(5) && page == art_page;
+                            if ok {
+                                let at = usize::from(page) * 128;
+                                display.shown[at..at + 128].copy_from_slice(&data);
+                                art_page += 1;
+                                if art_page == 8 {
+                                    ok = clearwave_ui::app::crc32(&display.shown) == art_crc;
+                                    if ok {
+                                        ui.art_review();
+                                        last_input = now;
+                                    }
+                                }
+                            }
+                            if !ok { ui.art_close(); }
+                            dirty = true;
+                            let n = encode(0x7c9c, &[u8::from(!ok), page], &mut out);
+                            port.send(&out[..n]);
+                        }
+                        Some(Request::ArtCommit(crc)) => {
+                            let code = match ui.cable_state() {
+                                Some(6) if crc == art_crc => 2,
+                                Some(7) if crc == art_crc && display.staging && art_page == 8
+                                    && clearwave_ui::app::crc32(&display.shown) == crc => {
+                                    if crate::flash::save_art(&display.shown) { 0 } else { 3 }
+                                }
+                                _ => 1,
+                            };
+                            if code != 2 {
+                                ui.art_close();
+                                dirty = true;
+                            }
+                            let n = encode(0x7c9d, &[code], &mut out);
+                            port.send(&out[..n]);
+                        }
                         Some(Request::LinkSpeed(speed)) if !import_started && !uploading && !ui.cable_open() => {
                             let n = encode(0x7c98, &[speed, 0, 0], &mut out);
                             port.send(&out[..n]);
@@ -942,31 +1108,84 @@ mod app {
                             dirty = true;
                             last_input = now;
                         }
+                        Some(Request::Write { offset: 0, session: s, size, data })
+                            if !ui.cable_open()
+                                && chirp_ok
+                                && chirp_first.is_none()
+                                && session == Some(s)
+                                && set_up =>
+                        {
+                            // Hold CHIRP's first block unanswered while the owner
+                            // decides on the keypad. Nothing is written before M.
+                            if ui.chirp_prompt() {
+                                chirp_first = Some((size, data, now));
+                                dirty = true;
+                            }
+                        }
                         Some(Request::Write {
                             offset,
                             session: s,
                             size,
                             data,
                         }) if ui.cable_open() && uploading && session == Some(s) && set_up => {
-                            let ok = offset == next_block
-                                && storage.import_block(offset, &data[..usize::from(size)]);
-                            let done = ok && offset + u16::from(size) == 0xa178;
-                            if ok {
-                                next_block = offset + u16::from(size);
-                                let [lo, hi] = offset.to_le_bytes();
-                                let n = encode(0x051e, &[lo, hi, 0, 0], &mut out);
-                                port.send(&out[..n]);
+                            import_block(
+                                storage, port, &mut ui, &mut radio.squelch, &mut journal, offset, &data[..usize::from(size)],
+                                &mut next_block, &mut import_started, &mut uploading, &mut restart_at, now,
+                            );
+                            dirty = true;
+                        }
+                        Some(Request::Reset) if restart_at.is_some() => restart_at = Some(now),
+                        Some(Request::Status) => {
+                            // Read-only: register reads and RAM state only.
+                            use clearwave_ui::serial::STATUS_LEN;
+                            let mut d = [0u8; STATUS_LEN];
+                            let side = &radio.vfo[radio.active];
+                            let r = rx.as_ref();
+                            d[0] = 1;
+                            d[1] = u8::from(cfg!(feature = "transmit"))
+                                | u8::from(r.is_some_and(|r| r.open)) << 1
+                                | u8::from(r.is_some()) << 2
+                                // SAFETY: written once at start-up.
+                                | u8::from(unsafe { CW_STORAGE_STATUS } == 0) << 3
+                                | u8::from(ui.locked()) << 4
+                                | u8::from(keypad::ptt_pressed()) << 5
+                                | u8::from(storage.layout() == clearwave_storage::Layout::Stock) << 6
+                                | u8::from(r.is_some_and(|r| r.tone().is_some())) << 7;
+                            // SAFETY: written once at start-up.
+                            d[2] = unsafe { CW_STORAGE_STATUS };
+                            d[3] = radio.active as u8;
+                            d[4..8].copy_from_slice(&side.frequency_10hz.to_le_bytes());
+                            d[8] = side.modulation as u8;
+                            d[9] = u8::from(side.narrow);
+                            d[10] = radio.squelch;
+                            d[11] = r.map_or(0, |r| r.bars);
+                            for (i, reg) in [0x67u8, 0x65, 0x63].into_iter().enumerate() {
+                                d[12 + 2 * i..14 + 2 * i].copy_from_slice(&receive::sample(reg).to_le_bytes());
                             }
-                            import_started = true;
-                            ui.cable_result(ok, done);
-                            dirty |= !ok || done;
-                            uploading = ok && !done;
+                            d[18..20].copy_from_slice(&board::battery_raw().to_le_bytes());
+                            d[20..22].copy_from_slice(&radio.voltage.to_le_bytes());
+                            d[22] = radio.battery;
+                            d[23] = storage.active_bank();
+                            d[24..28].copy_from_slice(&now.to_le_bytes());
+                            d[28] = key_held;
+                            d[29] = key_last;
+                            d[30] = key_count;
+                            d[31] = ui.screen() as u8;
+                            for (i, reg) in [0x30u8, 0x33, 0x37, 0x43, 0x47, 0x3f].into_iter().enumerate() {
+                                d[32 + 2 * i..34 + 2 * i].copy_from_slice(&receive::sample(reg).to_le_bytes());
+                            }
+                            d[44] = radio.battery_type;
+                            d[45] = side.channel.map_or(0xFF, |c| (c >> 8) as u8);
+                            d[46] = side.channel.map_or(0xFF, |c| c as u8);
+                            let n = encode(0x7c9a, &d, &mut out);
+                            port.send(&out[..n]);
                         }
                         Some(Request::Identify { session: s }) => {
                             mirror.stop();
-                            uploading = ui.cable_open()
-                                && !import_started
-                                && storage.active_bank() == boot_bank;
+                            chirp_ok = !import_started
+                                && storage.active_bank() == boot_bank
+                                && storage.layout() == clearwave_storage::Layout::Fusion;
+                            uploading = ui.cable_open() && chirp_ok;
                             if ui.cable_open() && !uploading {
                                 ui.cable_result(false, false);
                                 dirty = true;
@@ -987,11 +1206,33 @@ mod app {
                             data[..2].copy_from_slice(&offset.to_le_bytes());
                             data[2] = size as u8;
                             if storage.read_logical(offset, &mut data[4..4 + size]) {
+                                // Show CHIRP the settings ClearWave really uses.
+                                if storage.layout() == clearwave_storage::Layout::Fusion {
+                                    ui.chirp_overlay(radio.squelch, offset, &mut data[4..4 + size]);
+                                }
                                 let n = encode(0x051C, &data[..4 + size], &mut out);
                                 port.send(&out[..n]);
                             }
                         }
                         _ => {}
+                    }
+                }
+                if let Some((size, data, at)) = chirp_first {
+                    if ui.cable_open() {
+                        chirp_first = None;
+                        uploading = chirp_ok;
+                        if uploading {
+                            import_block(
+                                storage, port, &mut ui, &mut radio.squelch, &mut journal, 0, &data[..usize::from(size)],
+                                &mut next_block, &mut import_started, &mut uploading, &mut restart_at, now,
+                            );
+                        }
+                        dirty = true;
+                    } else if now.wrapping_sub(at) > CHIRP_WAIT_MS || ui.cable_state() != Some(0) {
+                        // CHIRP gives up after six seconds; say nothing changed.
+                        chirp_first = None;
+                        ui.cable_refused();
+                        dirty = true;
                     }
                 }
                 if let Some(request) = lab_request {
@@ -1029,6 +1270,11 @@ mod app {
             }
             let button = keypad::scan();
             let press = keys.update(button, now);
+            key_held = key_code(button);
+            if press.is_some() {
+                key_last = key_code(press);
+                key_count = key_count.wrapping_add(1);
+            }
             #[cfg(feature = "transmit")]
             {
                 use clearwave_ui::ptt::Mode;
@@ -1081,6 +1327,10 @@ mod app {
                 let station = grant.ok().map(|g| g.frequency_10hz);
                 let state = ptt.update(now, held, station, ui.tx_plan().timeout_ms);
                 let is = matches!(state, State::Active(_));
+                if is && let Some(freq) = station {
+                    ui.log_signal(freq, None, 0, true);
+                    history_changed = true;
+                }
                 if is && !was {
                     if let Ok(g) = grant {
                         rx = None;
@@ -1232,7 +1482,9 @@ mod app {
             if remote.is_some() {
                 last_input = now;
             }
-            if let Some(key) = press.and_then(to_key).or(remote) {
+            let accept_hold = !swallow && !woke_screen && rx.is_some() && remote.is_none();
+            let (press, held_action) = keys.gesture(press, now, |slot| accept_hold && ui.hold_enabled(slot));
+            if let Some(key) = held_action.map(Key::Held).or_else(|| press.and_then(to_key)).or(remote) {
                 save_due = true;
 
                 let watch = ui.display_settings().dual_watch_layout;
@@ -1401,7 +1653,7 @@ mod app {
                 && ui.scan_probe_due()
                 && let Some(receiver) = &mut rx
                 && now.wrapping_sub(poll_at) >= 3
-                && !receiver.likely_signal(now)
+                && !receiver.likely_signal()
             {
                 probed_quiet = true;
                 if let Some(next) = ui.scan_skip_quiet(radio.catalog()) {
@@ -1526,7 +1778,19 @@ mod app {
                 ui.setup_status(None);
                 dirty = true;
             }
+            if display.staging && !matches!(ui.cable_state(), Some(5..=7)) {
+                // Invalidate the borrowed LCD cache even after a timeout.
+                let frame = unsafe { &*core::ptr::addr_of!(CW_FRAME) };
+                lcd::blit(frame.pages());
+                display.shown.copy_from_slice(frame.pages());
+                display.staging = false;
+                dirty = true;
+            }
             if dirty {
+                if ui.contrast() != contrast {
+                    contrast = ui.contrast();
+                    lcd::contrast(contrast);
+                }
                 dirty = false;
                 drawn_at = now;
                 // SAFETY: the single-threaded main loop is the only user of CW_FRAME.

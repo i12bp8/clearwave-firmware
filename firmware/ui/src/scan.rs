@@ -12,6 +12,9 @@ pub(super) const RESUME_COUNT: usize = STOP + 1;
 pub(super) struct Scan {
     pub row: usize,
     pub list: u8,
+    // 10 waits for the first digit, 0..=9 holds the tens digit.
+    pub list_input: Option<u8>,
+    pub list_error: bool,
     pub custom: Option<(u32, u32)>,
     pub lower: Option<u32>,
     pub error: bool,
@@ -41,6 +44,8 @@ impl Scan {
         Self {
             row: 0,
             list: 25,
+            list_input: None,
+            list_error: false,
             custom: None,
             lower: None,
             error: false,
@@ -462,6 +467,37 @@ impl Ui {
             _ => key,
         };
         let s = &mut self.scan;
+        let mut requested = None;
+        s.list_error = false;
+        if self.screen == Screen::Scanning && s.row == 0 {
+            match (s.list_input.take(), key) {
+                (None, Key::Digit(2)) => {
+                    s.list_input = Some(10);
+                    return None;
+                }
+                (Some(10), Key::Digit(n @ 0..=9)) => {
+                    s.list_input = Some(n);
+                    return None;
+                }
+                (Some(tens), Key::Digit(n @ 0..=9)) => {
+                    let list = match tens * 10 + n {
+                        0 => 25,
+                        i @ 1..=24 => i,
+                        25 => 26,
+                        26 => 27,
+                        _ => 0,
+                    };
+                    if list == 0 || s.size(channels, list) == 0 {
+                        s.list_error = true;
+                        return None;
+                    }
+                    requested = Some(list);
+                }
+                (Some(_), Key::Exit) => return None,
+                _ => {}
+            }
+        }
+        let key = if requested.is_some() { Key::Digit(1) } else { key };
         match (self.screen, key) {
             (_, Key::Function) => {
                 self.entry = FrequencyEntry::new();
@@ -473,7 +509,7 @@ impl Ui {
                 s.error = false;
             }
             (Screen::Scanning, Key::Digit(1)) if s.row == 0 => {
-                let next = s.next_list(channels, s.list, true);
+                let next = requested.unwrap_or_else(|| s.next_list(channels, s.list, true));
                 if next == s.list {
                     return None;
                 }
@@ -568,6 +604,7 @@ impl Ui {
                 s.error = false;
             }
             (Screen::Scan, Key::Menu) => {
+                s.list_input = None;
                 s.up = true;
                 s.held = false;
                 s.changed = self.now;

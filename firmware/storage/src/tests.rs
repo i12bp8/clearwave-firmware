@@ -532,12 +532,13 @@ fn foreign_staging_data_and_out_of_bank_targets_are_refused() {
     drop(s);
     assert_eq!(f.ops, 0, "wrote despite foreign staging data");
     assert!(editable(0, 0x8000) && editable(0xC_0000, 0xC_8000));
-    assert!(!editable(0, 0x9000) && !editable(0, 0x1_0000) && !editable(0, 0x8001));
+    assert!(editable(0, 0x9000) && editable(0, 0xA000));
+    assert!(!editable(0, 0xB000) && !editable(0, 0x1_0000) && !editable(0, 0x8001));
     assert!(!editable(0xC_0000, 0x8000), "another bank");
 }
 
 #[test]
-fn chirp_stream_skips_unchanged_data_and_denies_non_channel_changes() {
+fn chirp_stream_skips_unchanged_data_and_checks_records() {
     let mut f = writable();
     let mut s = Storage::open(&mut f).unwrap();
     let mut block = [0; 128];
@@ -545,11 +546,11 @@ fn chirp_stream_skips_unchanged_data_and_denies_non_channel_changes() {
         let n = 128.min(0xa178 - at);
         assert!(s.read_logical(at as u16, &mut block[..n]));
         assert!(s.import_block(at as u16, &block[..n]));
-        if at >= 0x8800 {
-            block[0] ^= 1;
-            assert!(!s.import_block(at as u16, &block[..n]));
-        }
     }
+    // A VFO record with an impossible frequency is refused like a channel.
+    assert!(s.read_logical(0x9000, &mut block));
+    block[..4].copy_from_slice(&5u32.to_le_bytes());
+    assert!(!s.import_block(0x9000, &block));
     assert!(!s.import_block(0xb000, &block));
     assert!(!s.import_block(0xc000, &block));
     assert!(!s.import_block(0, &block[..16]));
@@ -564,6 +565,28 @@ fn chirp_stream_skips_unchanged_data_and_denies_non_channel_changes() {
     assert!(s.import_block(0, &block));
     block[12] &= !0x40;
     assert!(!s.import_block(0, &block));
+}
+
+#[test]
+fn chirp_stores_vfo_list_names_and_settings() {
+    let mut f = writable();
+    let mut s = Storage::open(&mut f).unwrap();
+    let mut block = [0; 128];
+    assert!(s.read_logical(0x8800, &mut block));
+    block[0x0E..0x12].copy_from_slice(b"HAM ");
+    assert!(s.import_block(0x8800, &block));
+    assert!(s.read_logical(0x9000, &mut block));
+    block[..4].copy_from_slice(&43_350_000u32.to_le_bytes());
+    assert!(s.import_block(0x9000, &block));
+    let mut tail = [0; 120];
+    assert!(s.read_logical(0xa100, &mut tail));
+    tail[0x5D] ^= 0x10;
+    assert!(s.import_block(0xa100, &tail));
+    let mut check = [0; 120];
+    assert!(s.read_logical(0xa100, &mut check));
+    assert_eq!(check, tail);
+    assert!(s.read_logical(0x8800, &mut block));
+    assert_eq!(&block[0x0E..0x12], b"HAM ");
 }
 
 /// Stock 7.x storage, shaped like the reconstructed factory flash: stock audio

@@ -45,10 +45,19 @@ pub fn app_header_sector(target: u32) -> bool {
         && (target - REGION).is_multiple_of(SLOT_BYTES)
 }
 
-/// Everything a staged rewrite may target: a bank's records, names and attributes.
+/// Everything a staged rewrite may target: a bank's records, names,
+/// attributes and list names, its VFO records and its settings block. Every
+/// sector stays below the bank's 0xB000 end; calibration is never a target.
 pub fn editable(bank_base: u32, target: u32) -> bool {
-    target.is_multiple_of(SECTOR as u32) && (bank_base..bank_base + 0x9000).contains(&target)
+    target.is_multiple_of(SECTOR as u32) && (bank_base..bank_base + BANK_EDITABLE).contains(&target)
 }
+
+/// One past the last logical sector a cable import or edit may rewrite.
+pub const BANK_EDITABLE: u32 = 0xB000;
+
+/// Fusion's 14 VFO records at 0x9000, 16 bytes each.
+const VFO_START: usize = 0x9000;
+const VFO_END: usize = 0x9000 + 14 * 16;
 
 const PAGE: usize = 256;
 
@@ -351,9 +360,10 @@ impl<F: FlashWrite> Storage<F> {
     }
 
     /// Change the bytes at a bank offset through a staged sector commit.
-    /// CHIRP sends every block, including holes. Only changed channel,
-    /// name and MR attribute blocks may be committed. Reject any other
-    /// change instead of acknowledging a setting we did not save.
+    /// CHIRP sends every block, including holes, up to 0xA178. Channel and
+    /// VFO records are checked; names, attributes, list names and the
+    /// settings block are stored as written. The caller applies the settings
+    /// ClearWave uses (`clearwave_ui::chirp`) after the last block.
     pub fn import_block(&mut self, offset: u16, bytes: &[u8]) -> bool {
         let start = usize::from(offset);
         // Cable import speaks Fusion's map; stock storage is read only.
@@ -371,11 +381,12 @@ impl<F: FlashWrite> Storage<F> {
         if &old[..bytes.len()] == bytes {
             return true;
         }
-        if start + bytes.len() > 0x8800 {
-            return false;
-        }
-        if start < 0x4000 {
-            for (record, prior) in bytes.chunks_exact(16).zip(old.chunks_exact(16)) {
+        let records = start < 0x4000 || (VFO_START..VFO_END).contains(&start);
+        if records {
+            for (i, (record, prior)) in bytes.chunks_exact(16).zip(old.chunks_exact(16)).enumerate() {
+                if start >= VFO_START && start + i * 16 >= VFO_END {
+                    break;
+                }
                 if record == prior || record == [255; 16] {
                     continue;
                 }

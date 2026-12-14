@@ -40,6 +40,17 @@ pub enum Request {
     },
     /// All bytes sent: verify and commit.
     AppEnd,
+    /// CHIRP's restart after an upload (0x05DD). Acted on only right after
+    /// an import that finished.
+    Reset,
+    /// Read-only diagnostics snapshot for the cable checker (reply 0x7c9a).
+    /// Never changes radio state, storage or the transmitter.
+    Status,
+    ArtBegin(u32),
+    ArtPage(u8, [u8; 128]),
+    ArtCommit(u32),
+    ArtRead(u8),
+    LogPage(u8),
     /// Read up to seven installed titles starting at this index.
     AppList(u8),
     /// Read the kind and title of up to seven slots starting at this slot.
@@ -170,6 +181,12 @@ impl Decoder {
                 })
             }
             (0x7c12, 0) => Some(Request::AppEnd),
+            (0x7c1b, 4) => Some(Request::ArtBegin(u32::from_le_bytes(p.try_into().ok()?))),
+            (0x7c1c, 129) if p[0] < 8 => Some(Request::ArtPage(p[0], p[1..].try_into().ok()?)),
+            (0x7c1d, 4) => Some(Request::ArtCommit(u32::from_le_bytes(p.try_into().ok()?))),
+            (0x7c1f, 1) if p[0] < 4 => Some(Request::LogPage(p[0])),
+            (0x7c1e, 1) if p[0] < 8 => Some(Request::ArtRead(p[0])),
+            (0x7c1a, 0) => Some(Request::Status),
             (0x7c13, 1) => Some(Request::AppList(p[0])),
             (0x7c14, 17) => Some(Request::AppRemove { slot: p[0], name: p[1..].try_into().ok()? }),
             (0x7c15, 1) => Some(Request::AppSlots(p[0])),
@@ -188,6 +205,7 @@ impl Decoder {
                 })
             }
             (0x0514, 4) => Some(Request::Identify { session: word(0) }),
+            (0x05DD, 0) => Some(Request::Reset),
             (0x051B, 8) if usize::from(p[2]) <= MAX_READ => Some(Request::Read {
                 offset: u16::from_le_bytes([p[0], p[1]]),
                 size: p[2],
@@ -218,6 +236,14 @@ pub fn encode(opcode: u16, data: &[u8], out: &mut [u8; MAX_READ + 16]) -> usize 
     out[6 + size..8 + size].copy_from_slice(&[0xDC, 0xBA]);
     8 + size
 }
+
+/// Key codes shared by remote keys (Lab record 6) and the status report.
+pub const KEY_NONE: u8 = 0xFF;
+/// The PTT key, reported only; there is no remote PTT.
+pub const KEY_PTT: u8 = 18;
+
+/// Length of the status report body (reply 0x7c9a, format 1).
+pub const STATUS_LEN: usize = 48;
 
 /// The identity reply body: version, no custom key, not locked, no challenge.
 /// On stock storage the name ends `s1`: logical reads then follow stock's own
@@ -384,6 +410,9 @@ mod tests {
         lying.extend_from_slice(&[1, 2, 3]);
         assert_eq!(feed(&mut d, &frame(0x7c11, &lying)), None);
         assert_eq!(feed(&mut d, &frame(0x7c12, &[])), Some(Request::AppEnd));
+        assert_eq!(feed(&mut d, &frame(0x7c1a, &[])), Some(Request::Status));
+        assert_eq!(feed(&mut d, &frame(0x05dd, &[])), Some(Request::Reset));
+        assert_eq!(feed(&mut d, &frame(0x7c1a, &[0, 0])), None);
         assert_eq!(feed(&mut d, &frame(0x7c13, &[7])), Some(Request::AppList(7)));
         assert_eq!(feed(&mut d, &frame(0x7c13, &[])), None);
         assert_eq!(feed(&mut d, &frame(0x7c15, &[7])), Some(Request::AppSlots(7)));

@@ -33,3 +33,14 @@ The extracted Fusion file contains only vectors and code for emulation. Never fl
 cbeabad3c0ecac6da216c860d890c65fa71bbbdbbaca33e9dee562a0ecd563c4  target/clearwave-native.bin
 7e0d212f7432d7efa452b3d4dbd8ed2860d53eab5f2b674703e3cfb19c172584  target/fusion-test.bin
 ```
+
+## Fast scan on 14 December 2026
+
+The [ARM emulator](tools/emulate_native.py) starts a memory scan on the synthetic four-channel fixture and introduces a signal at 146.250 MHz with a raw strength of 165. The same 60 million instruction trace was run on community commit `457da5b` and the development image using Rust 1.92.0. Both opened the speaker and stayed on that channel.
+
+| RSSI register reads | Earlier ClearWave | Development build |
+| --- | ---: | ---: |
+| On the signal frequency before audio opened | 33 | 3 |
+| Across the entire trace, including hold | 41 | 11 |
+
+The new receiver probes once per tune, then waits for full squelch and tone checks. The quiet synthetic fixture measured 334 positions per emulated second on Fast and 5 on Normal. The emulator has no analog settling, sensitivity, current draw or voice-quality model. These measurements compare ClearWave builds and modes only. A comparison with Fusion on hardware still needs a controlled signal source and identical channel plans.

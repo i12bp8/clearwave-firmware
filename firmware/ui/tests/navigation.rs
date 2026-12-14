@@ -685,7 +685,9 @@ fn side_shortcuts_are_independent_and_cancel_discards_an_edit() {
         Key::Star,
         Key::Down,
         Key::Menu,
-        // Down wraps to Reverse, the last action; once more reaches Lock.
+        // Wrap past Call, Sound and Reverse to Lock.
+        Key::Down,
+        Key::Down,
         Key::Down,
         Key::Down,
         Key::Menu,
@@ -828,6 +830,8 @@ fn a_side_key_can_toggle_repeater_reverse() {
         Key::Down,
         Key::Menu,
         Key::Down,
+        Key::Down,
+        Key::Down,
         Key::Menu,
         Key::Exit,
         Key::Function,
@@ -884,4 +888,84 @@ fn installed_library_handles_empty_sparse_full_and_removed_apps() {
     ui.refresh_installed(|_| (0, 64));
     ui.load_app_labels(|_| panic!("stale slot"));
     assert_eq!(ui.press(Key::Menu, CONTROLS, CHANNELS), None);
+}
+
+#[test]
+fn side_key_sound_and_call_work_without_apps() {
+    let mut ui = fixtures::view(&[
+        Key::Menu, Key::Digit(3), Key::Star, Key::Down, Key::Menu,
+        Key::Down, Key::Menu, Key::Function, Key::Scan,
+    ]);
+    assert_eq!(ui.screen(), Screen::Channels);
+    for key in [Key::Down, Key::Scan, Key::Exit] {
+        ui.press(key, CONTROLS, CHANNELS);
+    }
+    assert_eq!(ui.press(Key::Scan, CONTROLS, CHANNELS), Some(RadioRequest::TuneChannel { id: 20 }));
+    for key in [Key::Menu, Key::Digit(3), Key::Star, Key::Down, Key::Menu,
+                Key::Down, Key::Menu, Key::Function, Key::Scan] {
+        ui.press(key, CONTROLS, CHANNELS);
+    }
+    assert_eq!(ui.screen(), Screen::Sound);
+    ui.press(Key::Exit, CONTROLS, CHANNELS);
+    assert_eq!(ui.screen(), Screen::Radio);
+}
+
+#[test]
+fn scan_list_entry_keeps_the_current_scan_on_cancel_or_empty_list() {
+    let mut ui = fixtures::view(&[Key::Scan]);
+    ui.press(Key::Menu, CONTROLS, CHANNELS);
+    let mut press = |key| ui.press(key, CONTROLS, CHANNELS);
+    for key in [Key::Digit(2), Key::Digit(0), Key::Exit,
+                Key::Digit(2), Key::Digit(2), Key::Digit(6)] {
+        assert_eq!(press(key), None);
+    }
+    assert_eq!(press(Key::Up), Some(RadioRequest::TuneChannel { id: 20 }));
+    for list in [1, 24, 25, 0] {
+        assert_eq!(press(Key::Digit(2)), None);
+        assert_eq!(press(Key::Digit(list / 10)), None);
+        assert_eq!(press(Key::Digit(list % 10)), Some(RadioRequest::TuneChannel { id: 12 }));
+    }
+    assert!(ui.scanning());
+}
+
+#[test]
+fn log_filters_tx_and_keeps_app_activity_receive_only() {
+    let mut ui = Ui::new(DisplaySettings::default());
+    ui.observe(CHANNELS[0].frequency_10hz, Some(12), 6);
+    ui.tick(5000);
+    ui.log_signal(43_350_000, None, 0, true);
+    assert_eq!(ui.activity(0), Some(CHANNELS[0].frequency_10hz));
+    assert_eq!(ui.activity(1), None);
+    let mut page = [0; 84];
+    ui.log_page(0, &mut page);
+    assert_eq!(page[3], 2);
+    assert_eq!(page[13], 1);
+    assert_eq!(page[22], 6);
+    for key in [Key::Menu, Key::LowerSide, Key::Star] {
+        ui.press(key, CONTROLS, CHANNELS);
+    }
+    assert_eq!(ui.screen(), Screen::Log);
+    assert_eq!(ui.press(Key::Menu, CONTROLS, CHANNELS), Some(RadioRequest::TuneChannel { id: 12 }));
+    assert_eq!(ui.screen(), Screen::Radio);
+    ui.press(Key::Exit, CONTROLS, CHANNELS);
+    assert_eq!(ui.screen(), Screen::Radio);
+}
+
+#[test]
+fn home_holds_contrast_cancel_and_narrow_fm() {
+    let mut ui = fixtures::view(&[
+        Key::Menu, Key::Digit(3), Key::Star, Key::Digit(5), Key::Menu,
+        Key::Down, Key::Menu, Key::Digit(8), Key::Menu, Key::Up,
+    ]);
+    assert_eq!(ui.contrast(), 11);
+    ui.press(Key::Exit, CONTROLS, CHANNELS);
+    assert_eq!(ui.contrast(), 10);
+    ui.press(Key::Function, CONTROLS, CHANNELS);
+    assert!(ui.hold_enabled(0));
+    ui.press(Key::Held(0), CONTROLS, CHANNELS);
+    assert_eq!(ui.screen(), Screen::Log);
+    for key in [Key::Exit, Key::Function, Key::Star, Key::Digit(5), Key::Menu] {
+        ui.press(key, CONTROLS, CHANNELS);
+    }
+    assert!(ui.sound().narrower);
 }

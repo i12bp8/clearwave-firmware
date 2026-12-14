@@ -2,7 +2,7 @@
 //! Driver for the PY25Q16 SPI flash on SPI2 (PA0 clock, PA1 data out, PA2 data
 //! in, PA3 chip select). Reads anywhere. Erase and program are confined to
 //! [`Journal`]'s two settings sectors, the channel-edit staging sectors, the
-//! active bank's channel sectors and the installed-app area. The owner's
+//! active bank configuration, boot logo sector and installed-app area. The owner's
 //! first-start setup ([`Setup`]) alone may wipe the old firmware's data; it
 //! never touches calibration.
 
@@ -278,4 +278,50 @@ impl clearwave_ui::preferences::Pages for Journal {
         };
         ours(base) && erase_sector(base) && program_page(base, page)
     }
+}
+
+// Fusion's boot artwork sector. Never expose this to general channel writes.
+// Commit the magic last. The trailer lets us detect torn or damaged records.
+const ART: u32 = 0x011000;
+const MAGIC: &[u8; 8] = b"F4HWNLGO";
+
+pub fn boot_art(pixels: &mut [u8; 1024]) -> bool {
+    let mut tag = [0; 8];
+    read_bytes(ART, &mut tag) && &tag == MAGIC
+        && read_bytes(ART + 8, pixels)
+        && read_bytes(ART + 1032, &mut tag)
+        && (tag == [255; 8] || (&tag[..4] == b"CWB1"
+            && tag[4..] == clearwave_ui::app::crc32(pixels).to_le_bytes()))
+}
+
+pub fn save_art(pixels: &[u8; 1024]) -> bool {
+    let mut tag = [0; 8];
+    let mut header = [0; 8];
+    if !read_bytes(ART, &mut header) || !read_bytes(ART + 1032, &mut tag) {
+        return false;
+    }
+    let ours = &tag[..4] == b"CWB1";
+    if !(ours || tag == [255; 8]) || !(header == [255; 8] || &header == MAGIC
+        || (ours && header.iter().zip(MAGIC).all(|(&x, &m)| x == 255 || x == m))) {
+        return false;
+    }
+    // Never erase unrecognised data elsewhere in this sector.
+    let used = if ours || &header == MAGIC { 1040 } else { 0 };
+    if select(|| {
+        command(0x03, ART + used);
+        (used..4096).all(|_| transfer(0xff) == 0xff)
+    }) != Some(true) || !erase_sector(ART) {
+        return false;
+    }
+    tag[..4].copy_from_slice(b"CWB1");
+    tag[4..].copy_from_slice(&clearwave_ui::app::crc32(pixels).to_le_bytes());
+    if !program_page(ART + 1032, &tag) { return false; }
+    let mut pos = 0;
+    while pos < pixels.len() {
+        let address = ART + 8 + pos as u32;
+        let end = (pos + 256 - (address as usize & 255)).min(pixels.len());
+        if !program_page(address, &pixels[pos..end]) { return false; }
+        pos = end;
+    }
+    program_page(ART, MAGIC)
 }

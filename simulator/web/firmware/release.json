@@ -1,21 +1,21 @@
 {
   "name": "ClearWave",
-  "version": "0.1.0-beta.12",
-  "notes": "ClearWave for the Quansheng UV-K5(8) V3 with the API 5 app runtime. Tune, save channels and scan, then install FM Radio from Lab or run Pulse and the signal apps. Receive only is the default. Check board compatibility, backups and recovery before installing.",
+  "version": "0.1.0-beta.13",
+  "notes": "Program memories with CHIRP, scan named lists, customize key holds and LCD contrast, and use Radio Lab for boot images and RF history. Receive only by default. Experimental hardware support. Back up before first setup.",
   "build": "Receive only",
   "file": "clearwave-native.bin",
-  "size": 98256,
-  "sha256": "cbeabad3c0ecac6da216c860d890c65fa71bbbdbbaca33e9dee562a0ecd563c4",
-  "pages": 384,
-  "padding": 48,
-  "last_address": "0x0801A7FF",
+  "size": 109472,
+  "sha256": "1c44da970d73720c9ce275b21fe68c6e5992f7dc5f63657ff15bf430fb725240",
+  "pages": 428,
+  "padding": 96,
+  "last_address": "0x0801D3FF",
   "transmit": {
     "build": "Transmit",
     "file": "clearwave-native-tx.bin",
-    "size": 105660,
-    "sha256": "910f12a7dff4b67a41f63e97593d9bac408a2f040c4c960336511b67e7c04804",
-    "pages": 413,
-    "padding": 68,
-    "last_address": "0x0801C4FF"
+    "size": 116780,
+    "sha256": "f732ca8120714f4826a5dfd70a1ff4eb3b5a175caa0d7bde4cd70e2e0bac8734",
+    "pages": 457,
+    "padding": 212,
+    "last_address": "0x0801F0FF"
   }
 }

@@ -104,7 +104,11 @@ impl Ui {
         p[131] = self.brightness;
         // Bit 3 marks the saver as set, so 0 (off) differs from an old record.
         p[132] = self.power.saver | 8 | self.power.auto_off << 4;
-        // Bytes 133..162 are reserved for legacy app settings.
+        // Tagged extension in the retired app preferences area.
+        p[153] = u8::from(self.sound.narrower);
+        p[154..158].copy_from_slice(b"KEY1");
+        p[158..161].copy_from_slice(&self.keys.holds);
+        p[161] = self.keys.contrast;
         let d = &self.discovery;
         // Twelve 7-byte rows: 27 frequency bits, four peak bits, channel
         // plus one in 11 bits (zero means VFO), 13 bits of whole seconds.
@@ -112,7 +116,7 @@ impl Ui {
             .chunks_exact_mut(7)
             .zip(&d.hits[..d.count])
         {
-            let signal = hit.freq | (u32::from(hit.peak) << 27);
+            let signal = hit.freq | (u32::from(hit.peak) << 27) | (u32::from(hit.tx) << 31);
             let seconds = (hit.last.wrapping_sub(hit.start) / 1000).min(8191);
             let channel = hit
                 .channel
@@ -178,6 +182,11 @@ impl Ui {
         self.scan.light = p[10] as usize;
         self.scan.resume = p[11] as usize;
         self.keys.values = [p[12] as usize, p[13] as usize, p[14] as usize];
+        if &p[154..158] == b"KEY1" && p[158..161].iter().all(|&n| n <= 11) && (1..=15).contains(&p[161]) {
+            self.sound.narrower = p[153] == 1;
+            self.keys.holds.copy_from_slice(&p[158..161]);
+            self.keys.contrast = p[161];
+        }
         self.power.mode = p[15] as usize;
         self.power.wake = p[16] != 0;
         self.transmit.region = usize::from(p[22] & 0x7F);
@@ -211,7 +220,7 @@ impl Ui {
             for at in (HISTORY..CHECKPOINT).step_by(7) {
                 let signal = word(&p, at);
                 let freq = signal & 0x07ff_ffff;
-                let peak = (signal >> 27) as u8;
+                let peak = ((signal >> 27) & 15) as u8;
                 if !(1_800_000..=130_000_000).contains(&freq) || peak > 8 {
                     break;
                 }
@@ -224,6 +233,7 @@ impl Ui {
                     channel,
                     peak,
                     previous: true,
+                    tx: signal >> 31 != 0,
                     start: 0,
                     last: (detail >> 11) * 1000,
                 };
@@ -302,6 +312,23 @@ mod tests {
             writes: 0,
         }
     }
+    #[test]
+    fn holds_contrast_filter_and_tx_history_survive_restart() {
+        let mut m = memory();
+        let mut a = ui();
+        a.keys.holds = [11, 0, 3];
+        a.keys.contrast = 14;
+        a.sound.narrower = true;
+        a.log_signal(14_550_000, None, 0, true);
+        assert_eq!(a.save_preferences(&mut m, ROWS, 2), Save::Saved(0));
+        let mut b = ui();
+        assert_eq!(b.restore_preferences(&m, ROWS), Some(2));
+        assert_eq!(b.keys.holds, [11, 0, 3]);
+        assert_eq!(b.contrast(), 14);
+        assert!(b.sound().narrower && b.discovery.hits[0].tx);
+        assert_eq!(b.activity(0), None);
+    }
+
     #[test]
     fn interrupted_save_never_replaces_the_only_good_copy() {
         let mut m = memory();

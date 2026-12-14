@@ -709,6 +709,7 @@ mod wasm {
             Range => 7,
             Scanning => 8,
             Setup => 137,
+            Log => 138,
         }) + if ui.editing_value() {
             10
         } else if ui.entering_digits() {

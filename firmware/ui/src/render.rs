@@ -36,6 +36,35 @@ pub(crate) fn screen(
         Screen::Sound => draw_sound(ui, frame),
         Screen::Install => draw_install(ui, frame),
         Screen::Edit => draw_edit(ui, frame),
+        Screen::Log => {
+            let d = &ui.discovery;
+            let title: &[u8] = match d.filter { 1 => b"RX log", 2 => b"TX log", _ => b"RF log" };
+            header(frame, title);
+            if let Some(hit) = d.selected() {
+                let count = d.filtered().count() as u32;
+                let mut pos = decimal((u32::from(d.index)+1).min(count));
+                pos.push(b"/");
+                pos.push(decimal(count).as_slice());
+                right_aligned(frame, Font::Tiny, 100, 2, pos.as_slice());
+                frequency(frame, hit.freq, 15);
+                let mut info = Line::new();
+                info.push(if hit.tx { b"TX " } else { b"RX " });
+                if let Some(id) = hit.channel {
+                    info.push(b"CH ");
+                    info.push(decimal(u32::from(id)+1).as_slice());
+                    info.push(b"  ");
+                }
+                info.push(decimal(hit.last.wrapping_sub(hit.start)/1000).as_slice());
+                info.push(b"S");
+                if hit.previous { info.push(b"  SAVED"); }
+                centered(frame, Font::Tiny, 38, info.as_slice());
+                if !hit.tx { meter(frame, 47, hit.peak); }
+                centered(frame, Font::Tiny, 56, b"* FILTER  M TUNE  EXIT BACK");
+            } else {
+                centered(frame, Font::Ui, 25, b"No activity");
+                centered(frame, Font::Tiny, 56, b"* FILTER     EXIT BACK");
+            }
+        }
         Screen::About => {
             let mut channels_line = decimal(channels.count() as u32);
             channels_line.push(b" in bank ");
@@ -64,16 +93,30 @@ pub(crate) fn screen(
         Screen::Controls => draw_controls(ui, frame, radio.controls),
         Screen::Settings => draw_settings(ui, frame),
         Screen::Scan | Screen::Scanning | Screen::Range => draw_scan(ui, frame, radio, channels),
+        Screen::Cable if ui.cable >= 5 => {
+            header(frame, b"Boot image");
+            let (title, hint): (&[u8], &[u8]) = match ui.cable {
+                5 => (b"Receiving image", b"EXIT CANCEL"),
+                6 => (b"Save boot image?", b"M SAVE    EXIT CANCEL"),
+                _ => (b"Saving image", b"KEEP POWER ON"),
+            };
+            centered(frame, Font::Ui, 22, title);
+            centered(frame, Font::Tiny, 56, hint);
+        }
         Screen::Cable => {
             header(frame, b"Cable import");
+            let chirp = ui.cable_return == Screen::Radio;
             let (title, hint): (&[u8], &[u8]) = match ui.cable {
                 1 => (b"Ready for CHIRP", b"EXIT CLOSE"),
-                2 => (b"Import complete", b"RESTART BEFORE USE"),
+                2 => (b"Import complete", b"RESTARTING"),
                 3 => (b"Import stopped", b"RESTART AND CHECK DATA"),
+                4 => (b"Upload refused", b"NOTHING WAS CHANGED"),
+                _ if chirp => (b"Allow CHIRP upload?", b"M ALLOW     EXIT REFUSE"),
                 _ => (b"Allow channel edits?", b"M ALLOW 60 SEC   EXIT BACK"),
             };
             centered(frame, Font::Ui, 20, title);
-            centered(frame, Font::Tiny, 37, b"ACTIVE BANK ONLY");
+            let scope: &[u8] = if chirp { b"CHANNELS AND SETTINGS" } else { b"ACTIVE BANK ONLY" };
+            centered(frame, Font::Tiny, 37, scope);
             centered(frame, Font::Tiny, 57, hint);
         }
         Screen::Setup => draw_setup(ui, frame),
@@ -704,13 +747,14 @@ fn draw_edit(ui: &Ui, frame: &mut Framebuffer) {
 fn draw_sound(ui: &Ui, frame: &mut Framebuffer) {
     use super::sound::{AM_PROFILES, FM_PROFILES, SoundPage};
     let s = &ui.sound;
-    let labels: [&[u8]; 4] = [b"Audio level", b"FM sound", b"AM sound", b"Noise gate"];
+    let labels: [&[u8]; 5] = [b"Audio level", b"FM sound", b"AM sound", b"Noise gate", b"NFM RX"];
     let shown = |row: usize, value: usize| -> Line {
         let mut line = Line::new();
         match row {
             0 => line.push(decimal(value as u32 + 1).as_slice()),
             1 => line.push(FM_PROFILES[value]),
             2 => line.push(AM_PROFILES[value]),
+            4 => line.push(if value == 1 { b"6.25 kHz" } else { b"12.5 kHz" }),
             _ => line.push(if value == 1 { b"On" } else { b"Off" }),
         }
         line
@@ -726,12 +770,13 @@ fn draw_sound(ui: &Ui, frame: &mut Framebuffer) {
         );
         return;
     }
-    let values = [0, 1, 2, 3].map(|row| shown(row, s.value(row)));
-    let rows: [(&[u8], &[u8], RowKind); 4] = [
+    let values = [0, 1, 2, 3, 4].map(|row| shown(row, s.value(row)));
+    let rows: [(&[u8], &[u8], RowKind); 5] = [
         (labels[0], values[0].as_slice(), RowKind::Choice),
         (labels[1], values[1].as_slice(), RowKind::Choice),
         (labels[2], values[2].as_slice(), RowKind::Choice),
         (labels[3], values[3].as_slice(), RowKind::Switch),
+        (labels[4], values[4].as_slice(), RowKind::Switch),
     ];
     settings_page(frame, b"Sound", &rows, s.row, None);
 }
@@ -889,7 +934,7 @@ fn draw_launcher(ui: &Ui, frame: &mut Framebuffer) {
         text(frame, Font::Ui, 26, y, label, !selected);
     }
     text(frame, Font::Tiny, 5, 57, b"0 A/B", true);
-    centered(frame, Font::Tiny, 57, b"5 APPS");
+    centered(frame, Font::Tiny, 57, b"S2 LOG");
     right_aligned(frame, Font::Tiny, 119, 57, b"* LOCK");
 }
 
@@ -1219,7 +1264,7 @@ fn draw_controls(ui: &Ui, frame: &mut Framebuffer, controls: RadioControls) {
         (b"Step", trimmed(&step)),
         (
             b"Bandwidth",
-            if controls.narrow { b"Narrow" } else { b"Wide" },
+            if controls.narrow && ui.sound.narrower && controls.modulation == super::Modulation::Fm { b"6.25 RX" } else if controls.narrow { b"Narrow" } else { b"Wide" },
         ),
         (b"Mode", mode(controls.modulation)),
     ];
@@ -1361,11 +1406,23 @@ fn adjust_timer(frame: &mut Framebuffer, label: &[u8], i: usize, light: bool) {
 
 fn draw_keys(ui: &Ui, frame: &mut Framebuffer) {
     use super::keys::ACTIONS;
-    let names: [&[u8]; 4] = [b"Auto lock", b"Upper key", b"Lower key", b"Lock now"];
+    let names: [&[u8]; 8] = [b"Auto lock", b"Upper key", b"Lower key", b"Lock now",
+        b"Hold upper", b"Hold lower", b"Hold M", b"Contrast"];
     let row = ui.settings_row;
     if let Some(i) = ui.keys.edit {
         if row == 0 {
             adjust_timer(frame, names[row], i, false);
+            return;
+        }
+        if row == 7 {
+            let val = |n: usize| decimal((n % 15 + 1) as u32);
+            adjust(frame, names[row], val(i).as_slice(), val(i+1).as_slice(), val(i+14).as_slice());
+            return;
+        }
+        if row >= 4 {
+            use super::keys::hold_label;
+            let n = ACTIONS.len()+2;
+            adjust(frame, names[row], hold_label(i), hold_label((i+1)%n), hold_label((i+n-1)%n));
             return;
         }
         let values = &ACTIONS;
@@ -1381,7 +1438,9 @@ fn draw_keys(ui: &Ui, frame: &mut Framebuffer) {
     }
     let [delay, upper, lower] = ui.keys.values;
     let delay = timer_label(delay, false);
-    let rows: [(&[u8], &[u8], RowKind); 4] = [
+    let hold = ui.keys.holds.map(|n| super::keys::hold_label(usize::from(n)));
+    let contrast = decimal(u32::from(ui.keys.contrast));
+    let rows: [(&[u8], &[u8], RowKind); 8] = [
         (names[0], delay.as_slice(), RowKind::Choice),
         (names[1], ACTIONS[upper], RowKind::Choice),
         (names[2], ACTIONS[lower], RowKind::Choice),
@@ -1390,8 +1449,12 @@ fn draw_keys(ui: &Ui, frame: &mut Framebuffer) {
             b"M *",
             RowKind::Action(b"M LOCK        EXIT BACK"),
         ),
+        (names[4], hold[0], RowKind::Choice),
+        (names[5], hold[1], RowKind::Choice),
+        (names[6], hold[2], RowKind::Choice),
+        (names[7], contrast.as_slice(), RowKind::Choice),
     ];
-    settings_page(frame, b"Keys", &rows, row, None);
+    settings_page(frame, b"Keys & LCD", &rows, row, None);
 }
 
 pub(crate) const WATCH: [&[u8]; 3] = [b"Single", b"Dual", b"Full"];
@@ -1655,11 +1718,14 @@ fn draw_scan(
         }
         frequency(frame, vfo.frequency_10hz, 16);
         let (name, len) = vfo_name(&vfo);
+        let mut tone = [0; 12];
         centered(
             frame,
             Font::Ui,
             37,
-            if scan.row == 0 || scan.checking.is_some() {
+            if let Some(code) = ui.heard_tone.filter(|_| vfo.receiving) {
+                crate::tones::label(code, &mut tone)
+            } else if scan.row == 0 || scan.checking.is_some() {
                 &name[..len]
             } else if scan.up {
                 b"Up"
@@ -1667,23 +1733,35 @@ fn draw_scan(
                 b"Down"
             },
         );
-        frame.fill(
-            4,
-            49,
-            scan.progress(if scan.list == 27 {
-                scan.fav_len
-            } else {
-                channels.count()
-            }),
-            1,
-            true,
-        );
-        let hint: &[u8] = if scan.error {
+        if vfo.receiving {
+            meter(frame, 49, vfo.signal_segments);
+        } else {
+            frame.fill(
+                4,
+                49,
+                scan.progress(if scan.list == 27 {
+                    scan.fav_len
+                } else {
+                    channels.count()
+                }),
+                1,
+                true,
+            );
+        }
+        let mut prompt = *b"LIST __   00 ALL   25 MIX";
+        let hint: &[u8] = if let Some(first) = scan.list_input {
+            if first < 10 {
+                prompt[5] = b'0' + first;
+            }
+            &prompt
+        } else if scan.list_error {
+            b"NO CHANNELS   2 RETRY"
+        } else if scan.error {
             b"CANNOT SKIP    EXIT RETURN"
         } else if scan.skip_count > 0 {
             b"* SKIP   0 UNDO   M KEEP"
         } else if scan.row == 0 {
-            b"* SKIP   1 LIST   M KEEP"
+            b"* SKIP  1 NEXT  2 LIST  M KEEP"
         } else {
             b"* SKIP   M KEEP   EXIT BACK"
         };

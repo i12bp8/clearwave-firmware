@@ -101,8 +101,9 @@ pub fn scan() -> Option<Button> {
 }
 
 /// PTT alone, independent of the matrix: a key pressed while transmitting
-/// must not read as a release.
-#[cfg(all(target_os = "none", feature = "transmit"))]
+/// must not read as a release. The receive-only image reads it only for the
+/// cable status report.
+#[cfg(target_os = "none")]
 pub fn ptt_pressed() -> bool {
     read(GPIOB + IDR) & (1 << 10) == 0
 }
@@ -115,6 +116,7 @@ pub struct Keys {
     held: Option<Button>,
     pressed: u32,
     repeated: u32,
+    pending: Option<(Button, u8)>,
 }
 
 impl Keys {
@@ -124,6 +126,35 @@ impl Keys {
     pub fn after_launch(down: Option<Button>) -> Self {
         let held = down.filter(|k| matches!(k, Button::Menu | Button::Digit(_)));
         Self { candidate: held, held, ..Self::default() }
+    }
+
+    // Defer only home keys with an assigned hold. A change of screen,
+    // a wake gesture or PTT cancels the pending tap.
+    pub fn gesture(&mut self, press: Option<Button>, now: u32, enabled: impl Fn(u8) -> bool)
+        -> (Option<Button>, Option<u8>)
+    {
+        if let Some((button, slot)) = self.pending {
+            if !enabled(slot) || (self.held.is_some() && self.held != Some(button)) {
+                self.pending = None;
+            } else if self.held.is_none() {
+                self.pending = None;
+                return (Some(button), None);
+            } else if now.wrapping_sub(self.pressed) >= 650 {
+                self.pending = None;
+                return (None, Some(slot));
+            }
+        }
+        let slot = match press {
+            Some(Button::Side1) => 0,
+            Some(Button::Side2) => 1,
+            Some(Button::Menu) => 2,
+            _ => return (press, None),
+        };
+        if enabled(slot) {
+            self.pending = press.map(|button| (button, slot));
+            return (None, None);
+        }
+        (press, None)
     }
 
     pub fn update(&mut self, button: Option<Button>, now: u32) -> Option<Button> {
@@ -156,6 +187,27 @@ impl Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assigned_hold_sends_exactly_one_action_and_release_sends_only_a_tap() {
+        let mut keys = Keys::default();
+        let mut sample = |button, time| {
+            let press = keys.update(button, time);
+            keys.gesture(press, time, |slot| slot == 0)
+        };
+        let side = Some(Button::Side1);
+        for (button, time) in [(side, 0), (side, 6), (None, 100)] {
+            assert_eq!(sample(button, time), (None, None));
+        }
+        assert_eq!(sample(None, 106), (side, None));
+        sample(side, 200);
+        sample(side, 206);
+        assert_eq!(sample(side, 855), (None, None));
+        assert_eq!(sample(side, 856), (None, Some(0)));
+        assert_eq!(sample(side, 999), (None, None));
+        sample(None, 1000);
+        assert_eq!(sample(None, 1006), (None, None));
+    }
 
     #[test]
     fn bounce_cannot_double_enter_a_digit() {

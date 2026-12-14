@@ -17,6 +17,8 @@
 
 ClearWave is an experimental Rust firmware for one radio board. The base firmware handles tuning, memories and scanning. Add native apps individually through Radio Lab, or try them in a browser before you touch the radio.
 
+For this development branch, see the [Fusion 7 comparison](docs/fusion-defaults.md), [scan controls](docs/scanning.md), [CHIRP guide](docs/chirp.md) and [radio checks](docs/radio-check.md). Published builds and the hosted simulator may differ.
+
 ## Try it in a minute
 
 | Open the simulator | What to try |
@@ -109,3 +111,5 @@ whether you used a simulator or physical radio. Leave out personal radio data.
 
 **Development disclosure** · Agentic AI was used to help develop this firmware,
 including implementation, tests and documentation.
+
+See [boot artwork](docs/front-panel.md#personalize-the-boot-image) and [RF log and shortcuts](docs/front-panel.md#rf-log-and-shortcuts).

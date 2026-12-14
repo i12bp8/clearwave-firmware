@@ -275,6 +275,7 @@ class Radio:
         self.lcd_commands = []
         self.lcd_bytes = 0
         self.rssi_reads = 0
+        self.acquiring = {}
         self.frame_ticks = []
         self.frames = []  # every complete screen, captured when chip select is released
         self.data_since_release = 0
@@ -408,9 +409,13 @@ class Radio:
                     return
                 self.operate(op, address)
                 return
+        if sector == 0x11000 and getattr(self, "allow_art", False):
+            assert (op == 0x20 and address == sector) or (op == 2 and address + len(self.command) - 4 <= 0x11410)
+            self.operate(op, address)
+            return
         banks = (0,) + tuple(0xC0000 + 0x10000 * i for i in range(4))
         # Stock storage keeps its channel names at 0x00E000.
-        channel_area = any(b <= sector < b + 0x9000 for b in banks) or sector == STOCK_NAMES
+        channel_area = any(b <= sector < b + 0xB000 for b in banks) or sector == STOCK_NAMES
         app_area = APP_AREA[0] <= sector < APP_AREA[1]
         # A Fusion app is never written; only the slot a test approved for
         # removal on the keypad may be erased.
@@ -508,7 +513,7 @@ class Radio:
                     0x2f: (0x9890, 0x9990), 0x53: (0x2028,), 0x77: (0x88ef,), 0x7e: (0x303e,),
                     0x30: (0, 0xbff1), 0x31: (0, 1), 0x33: (0x9000, 0x9044, 0x9048, 0x9046, 0x904a),
                     0x37: (0x9d1f, 0x9f1f, 0x1d00), 0x38: range(65536), 0x39: range(1984),
-                    0x3d: (0, 0x2aab), 0x42: (0x6f5c, 0x6b5a), 0x43: (0x3028, 0x4048, 0x7e2c),
+                    0x3d: (0, 0x2aab), 0x42: (0x6f5c, 0x6b5a), 0x43: (0x3028, 0x4048, 0x2058, 0x7e2c),
                     0x47: (0x6042, 0x6142, 0x6542, 0x6742, 0x6942), 0x48: tuple(0x3008 | g << 4 for g in range(64)), 0x49: (0x2ab2,),
                     0x54: (0x9009, 0x8546, 0x8566, 0x8846), 0x55: (0x31a9, 0x3200, 0x33a9, 0x3600, 0x3af0, 0x3d00, 0x38c0), 0x73: (0x4681, 0x4691), 0x7b: (0x73dc,),
                     # Sub-audio detection only: CTCSS mode, 55 Hz reference, tail detect.
@@ -645,7 +650,9 @@ class Radio:
         if self.selected and 8 <= self.bits < 24:
             assert not self.out_mode("B", 9)
             command = self.word >> (self.bits - 8)
-            assert command in (0x82, 0x8c, 0xb1, 0xbf, 0xf3, 0xe3, 0xe5, 0xe7, 0xe8, 0xe9, 0xea)
+            # The last six are written registers the cable status report reads back.
+            assert command in (0x82, 0x8c, 0xb1, 0xbf, 0xf3, 0xe3, 0xe5, 0xe7, 0xe8, 0xe9, 0xea,
+                               0xb0, 0xb3, 0xb7, 0xc3, 0xc7)
             if command == 0x8c:
                 self.update_squelch()
                 value = int(bool(self.rf_irq))
@@ -659,6 +666,9 @@ class Radio:
             elif command == 0xe7:
                 if self.bits == 8:
                     self.rssi_reads += 1
+                    if self.frequency in self.signals and not self.speaker:
+                        f = self.frequency
+                        self.acquiring[f] = self.acquiring.get(f, 0) + 1
                 value = self.signals.get(self.frequency, 60)
             elif command in (0xe8, 0xe9, 0xea):
                 # Detector registers: bit 15 set means nothing found.
@@ -1221,36 +1231,97 @@ def check_receive_apps(args, image, shots, idle):
         link.run(1_000_000)
     assert brr() == 1250, "line speed did not return to 38400"
     assert chirp(0x7c17, bytes([3])) == b"", "unknown speed accepted"
-    if not full:
-        print("Standalone fixtures lack the optional Cable import and FM packages.")
-        return
+    # The cable checker's read-only status report.
+    def status():
+        reply = chirp(0x7c1a, b"")
+        assert reply[:2] == b"\x9a\x7c" and len(reply) == 4 + 48, reply
+        return reply[4:]
+    before = status()
+    assert before[0] == 1 and before[1] & 0b1100 == 0b1100, before[:4].hex()
+    freq = int.from_bytes(before[4:8], "little")
+    assert 1_800_000 <= freq <= 130_000_000, freq
+    assert before[1] & 0x20 == 0 and before[28] == 0xFF, "phantom key or PTT"
+    link.press("2")
+    link.press("exit")
+    after = status()
+    assert after[29] == 1 and after[30] == (before[30] + 2) % 256, after[28:31].hex()
+    assert int.from_bytes(after[24:28], "little") > int.from_bytes(before[24:28], "little")
+    rx_enable = int.from_bytes(after[32:34], "little")
+    assert rx_enable & 0x0002 == 0, f"status saw the transmitter enabled: {rx_enable:#06x}"
+    assert chirp(0x7c1a, b"\0") == b"", "status accepted a payload"
+    assert not link.edit_writes, "status report wrote to flash"
+    # CHIRP: the first write raises a prompt on the radio and waits for M.
     session = bytes.fromhex("6a395764")
+    def wait(seconds):
+        start = link.ticks
+        while (link.ticks - start) * 50e-6 < seconds:
+            link.run(1_000_000)
+    def write(offset, chunk, wait=250_000):
+        return chirp(0x51d, struct.pack("<HBB", offset, len(chunk), 1) + session + chunk, wait)
     block = bytearray(link.flash[:128])
     struct.pack_into("<I", block, 0, 14552500)
-    patch = bytes.fromhex("00008001") + session + block
+    assert not write(0, block), "write accepted before identify"
     assert chirp(0x514, session)[:2] == b"\x15\x05"
-    assert not chirp(0x51d, patch) and not link.edit_writes
-    for key in ("menu", "5", "menu", "menu"):
-        link.press(key)
-    remote(0)
+    assert not write(0, block, 3_000_000) and not link.edit_writes, "wrote before the owner allowed it"
+    assert status()[31] == 8, "no prompt on the radio"
+    shots["chirp_prompt"] = link.screen()
+    wait(6)                                  # CHIRP gives up after six seconds
+    shots["chirp_refused"] = link.screen()
+    assert not link.edit_writes, "refused upload wrote"
+    assert 0x51e not in dict(lab_replies(bytes(link.uart_tx))), "refused upload answered"
+    link.press("exit")
+    assert status()[31] == 0, "refusal did not return home"
+    # Retry: allow with M, then the held first block is answered.
     assert chirp(0x514, session)[:2] == b"\x15\x05"
-    assert not chirp(0x51d, patch) and not link.edit_writes
+    assert not write(0, block, 3_000_000)
+    link.uart_tx.clear()
     link.press("menu")
-    assert not chirp(0x51d, patch) and not link.edit_writes
-    assert chirp(0x514, session)[:2] == b"\x15\x05"
-    reply = chirp(0x51d, patch, 80_000_000)
+    link.run(40_000_000)
+    reply = bytes(b ^ bytes.fromhex("166c14e62e910d402135d5401303e980")[i % 16]
+                  for i, b in enumerate(link.uart_tx[4:-4]))
     assert reply[:6] == bytes.fromhex("1e0504000000"), reply
     assert link.flash[:128] == block
-    # Complete the driver's configuration range, including the final short
-    # block. The fixture has erased bytes in all logical holes.
+    # Settings CHIRP shows: read them, change squelch, screen inversion and
+    # Fusion's F_LOCK (a transmit restriction ClearWave must not take from a cable).
+    shown = bytearray()
+    for offset in range(0xa000, 0xa178, 128):
+        n = min(128, 0xa178 - offset)
+        data = chirp(0x51b, struct.pack("<HBB", offset, n, 0) + session)
+        shown += data[8:8 + n]
+    assert shown[0x01] == status()[10], "CHIRP shows the squelch the radio uses"
+    shown[0x01] = 7
+    shown[0x15D] |= 0x10
+    shown[0x150] = 10
     for offset in range(128, 0xa178, 128):
-        chunk = link.flash[offset:min(offset+128, 0xa178)]
-        cmd = struct.pack("<HBB", offset, len(chunk), 1) + session + chunk
-        reply = chirp(0x51d, cmd, 250_000)
+        chunk = bytes(link.flash[offset:min(offset + 128, 0xa178)])
+        changed = offset >= 0xa000
+        if changed:
+            chunk = bytes(shown[offset - 0xa000:offset - 0xa000 + len(chunk)])
+        # A changed block is staged through three sector rewrites.
+        reply = write(offset, chunk, 80_000_000 if changed else 250_000)
         assert reply[:6] == struct.pack("<HHH", 0x51e, 4, offset), (offset, reply)
-    assert not chirp(0x51d, patch), "duplicate block accepted"
+    assert not write(0, block), "duplicate block accepted"
     assert not link.violations
-    print("Viewer reconstructed all 128 tiles. CHIRP requires physical consent and a fresh session, commits and rejects replay.")
+    assert set(link.edit_writes) <= {0x0000, 0xA000, 0x14000, 0x15000}, link.edit_writes
+    shots["chirp_done"] = link.screen()
+    chirp(0x5dd, b"", 2_000_000)             # CHIRP's reset
+    assert link.restarted, "radio did not restart after the import"
+    after = Radio(image, args.elf, bytearray(link.flash))
+    after.run(43_000_000)
+    assert after.flash[0xa150] == 10, "Fusion bytes kept for a return to Fusion"
+    def reboot_status(r):
+        r.uart_tx.clear()
+        r.serial_send(lab_frame(0x7c1a, b""))
+        r.run(3_000_000)
+        return dict(lab_replies(bytes(r.uart_tx)))[0x7c9a]
+    st = reboot_status(after)
+    assert st[10] == 7, f"squelch after import {st[10]}"
+    assert after.screen() != home and not after.violations
+    print("CHIRP: first write waits for M on the radio, a refusal changes nothing, an allowed upload "
+          "applies channels and settings, keeps transmit settings radio-only and restarts on reset.")
+    if not full:
+        print("Standalone fixtures lack the optional FM package.")
+        return
 
     # FM radio: the installed package powers the BK1080 up on 100.0 MHz and puts the BK4829 to sleep.
     fm = Radio(image, args.elf, with_app("fm-radio"))
@@ -1340,6 +1411,96 @@ def check_receive_apps(args, image, shots, idle):
     print("Previous activity and VHF scan resume passed.")
 
 
+def check_front_controls(image, elf):
+    radio = Radio(image, elf, fixture())
+    radio.run(43_000_000)
+    for key in ("f", "down", "down", "menu", "f", "f", "*", "5", "menu", "f"):
+        radio.press(key)
+    assert radio.rf[0x43] == 0x2058, "narrower FM receive filter"
+    for key in ("menu", "3", "*", "5", "menu", "down", "menu", "8", "menu", "up", "menu", "f"):
+        radio.press(key)
+    commands = radio.lcd_commands
+    levels = [commands[i + 1] for i, cmd in enumerate(commands[:-1]) if cmd == 0x81]
+    assert levels[-2:] == [31, 32], levels
+    radio.press("side1", hold=35_000_000)
+    radio.uart_tx.clear()
+    radio.serial_send(lab_frame(0x7c1a, b""))
+    radio.run(3_000_000)
+    assert dict(lab_replies(bytes(radio.uart_tx)))[0x7c9a][31] == 18, "hold to open RF log"
+    print("Narrower FM, LCD contrast and RF log shortcut passed.")
+
+
+def check_boot_art(image, elf):
+    r = Radio(image, elf, fixture())
+    r.run(43_000_000)
+    def ask(op, data, wait=2_000_000):
+        r.uart_tx.clear()
+        r.serial_send(lab_frame(op, data))
+        r.run(wait)
+        replies = dict(lab_replies(bytes(r.uart_tx)))
+        return replies[op + 128]
+    def get():
+        return b"".join(ask(0x7c1e, bytes([p]))[2:] for p in range(8))
+    original = get()
+    assert len(original) == 1024 and original == r.frames[1]
+    bitmap = bytes((n * 17 + n // 5) & 255 for n in range(1024))
+    crc = struct.pack("<I", zlib.crc32(bitmap))
+    def offer():
+        assert ask(0x7c1b, crc) == bytes([0])
+        for page in range(8):
+            reply = ask(0x7c1c, bytes([page]) + bitmap[page*128:page*128+128])
+            assert reply == bytes([0, page]), reply
+    assert ask(0x7c1b, crc) == bytes([0])
+    assert ask(0x7c1c, bytes([1]) + bytes(128))[0] == 1
+    offer()
+    r.serial_send(lab_frame(0x7c01, bytes([6, 0]) + bytes(14)))
+    r.run(3_000_000)
+    assert ask(0x7c1d, crc) == bytes([2])
+    r.press("exit")
+    assert ask(0x7c1d, crc) == bytes([1]) and get() == original
+    offer()
+    r.press("menu")
+    r.flash[0x11fff] = 0x55
+    assert ask(0x7c1d, crc) == bytes([3])
+    assert r.flash[0x11fff] == 0x55 and not r.violations
+    r.flash[0x11fff] = 0xff
+    before = bytes(r.flash)
+    offer()
+    r.press("menu")
+    r.allow_art = True
+    assert ask(0x7c1d, crc, 10_000_000) == bytes([0])
+    r.allow_art = False
+    assert get() == bitmap and ask(0x7c1d, crc) == bytes([1])
+    assert r.flash[:0x11000] == before[:0x11000] and r.flash[0x12000:] == before[0x12000:]
+    assert not r.violations, r.violations
+    for damaged, expected in [(False, bitmap), (True, original)]:
+        flash = bytearray(r.flash)
+        if damaged:
+            flash[0x11008] ^= 1
+        boot = Radio(image, elf, flash)
+        boot.run(3_000_000)
+        assert boot.frames[1] == expected and not boot.violations
+    print("Boot image: cancellation, local approval, bounds, readback, reboot and CRC fallback passed.")
+
+
+def check_scan_display(candidate, shots):
+    """Check the live list prompt, signal meter and tone on a held channel."""
+    candidate.press("2")
+    candidate.press("0")
+    shots["scan_list_input"] = candidate.screen()
+    candidate.press("0")
+    candidate.run(10_000_000)
+    plain = candidate.screen()
+    assert candidate.speaker and candidate.frequency == 14625000
+    assert pixels(plain)[56:] != pixels(shots["scan_list_input"])[56:]
+    assert sum(pixels(plain)[49]) == 6 * 13, "expected six signal segments"
+    candidate.tones = {14625000: ((885 * 10000 + 4842) // 4843, 0x8000, 0)}
+    candidate.run(25_000_000)
+    shots["scan_tone"] = candidate.screen()
+    assert pixels(plain)[37:47] != pixels(candidate.screen())[37:47], "missing scan tone"
+    assert candidate.speaker and not candidate.violations
+
+
 def main():
     if not __debug__:
         sys.exit("Emulator checks require Python assertions")
@@ -1371,6 +1532,8 @@ def main():
     assert radio.frames[1] == logo_bytes, "boot logo not shown"
     assert any(radio.backlight_history), "backlight never turned on"
     shots["boot"] = radio.frames[1]
+    check_boot_art(image, args.elf)
+    check_front_controls(image, args.elf)
     # The calibrated squelch for 145.525 MHz at level 3, as Fusion derives it.
     sq = {r: radio.rf.get(r) for r in (0x78, 0x4f, 0x4d, 0x4e)}
     assert sq == {0x78: 0x645A, 0x4f: 0x4632, 0x4d: 0xA05A, 0x4e: 0x6F3C}, {r: hex(v or 0) for r, v in sq.items()}
@@ -1835,6 +1998,15 @@ def main():
     ):
         reply, data = exchange(0x051B, struct.pack("<HBBI", offset, size, 0, session))
         assert reply == 0x051C and data[:4] == struct.pack("<HBB", offset, size, 0), hex(offset)
+        if offset == 0xA000:
+            # Live values replace the settings ClearWave keeps in its journal:
+            # RX profiles, squelch, brightness, saver, watch and backlight.
+            live = {0x00, 0x01, 0x08, 0x0B, 0x0C, 0x0D}
+            # Default 12.5 kHz NFM RX replaces only the driver field.
+            expected[0x0E] &= 0xF9
+            assert all(data[4 + i] == expected[i] for i in range(size) if i not in live), "settings read"
+            assert data[4 + 0x01] <= 9 and data[4 + 0x08] >> 4 == expected[0x08] >> 4
+            continue
         assert data[4:] == bytes(expected), f"serial read at {offset:#x}"
     exchange(0x051B, struct.pack("<HBBI", 0, 16, 0, session + 1), expect=False)  # wrong session
     # A correctly framed and checksummed EEPROM write (0x051D) must be ignored.
@@ -1874,10 +2046,15 @@ def main():
     candidate.press("side1")
     candidate.signals = {14625000: 165}
     candidate.rssi_reads = 0
+    candidate.acquiring.clear()
     candidate.run(60_000_000)
     assert candidate.frequency == 14625000 and candidate.speaker
+    # A single probe (discard + sample) and the first full squelch poll.
+    # Allow fewer reads if the signal arrived during an existing dwell.
+    assert 1 <= candidate.acquiring[14625000] <= 3, candidate.acquiring
     assert 0 < candidate.rssi_reads <= 100, candidate.rssi_reads
     print(f"Fast scan acquisition and hold: {candidate.rssi_reads} RSSI reads.")
+    check_scan_display(candidate, shots)
     fast.signals = {14625000: 165}
     fast.run(60_000_000)
     assert fast.frequency == 14625000 and fast.speaker, "fast scan missed a signal"
@@ -1985,7 +2162,11 @@ def main():
     assert tone.speaker
     plain = tone.screen()
     tone.tones = {here: ((885 * 10000 + 4842) // 4843, 0x8000, 0)}  # 88.5 Hz
-    tone.run(20_000_000)
+    # Detection needs several matching reads: allow up to 0.15 s of radio time.
+    for _ in range(30):
+        tone.run(1_000_000)
+        if tone.screen() != plain:
+            break
     shots["tone_ctcss"] = tone.screen()
     assert tone.speaker and shots["tone_ctcss"] != plain, "heard CTCSS tone not shown"
     word = golay(0o023)

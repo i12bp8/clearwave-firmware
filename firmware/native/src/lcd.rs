@@ -21,6 +21,13 @@ fn data(byte: u8) {
 /// Contrast (electronic volume), 0–63.
 pub const CONTRAST: u8 = 31;
 
+pub fn contrast(level: u8) {
+    clear(GPIOB, CS);
+    command(0x81);
+    command(21 + level.clamp(1, 15));
+    set(GPIOB, CS);
+}
+
 pub fn init() {
     clear(GPIOB, CS);
     command(0xAE); // display off while the controller RAM is undefined
@@ -80,7 +87,9 @@ pub fn blit(pages: &[u8; 1024]) {
 /// Mirror the last displayed pixels. The caller initializes this from the
 /// boot logo, which is already on screen before the first UI update.
 pub struct Display {
-    shown: [u8; 1024],
+    // While Lab stages an image, bypass the diff cache and blit whole frames.
+    pub(crate) shown: [u8; 1024],
+    pub(crate) staging: bool,
 }
 
 impl Display {
@@ -93,14 +102,18 @@ impl Display {
     /// reserves a single 1 KiB frame: the logo, or a blank screen.
     pub fn start(logo: bool) -> Self {
         let mut shown = [0; 1024];
-        if logo {
+        if logo && (crate::flash::SpiFlash::open().is_none() || !crate::flash::boot_art(&mut shown)) {
             crate::logo::unpack(&mut shown);
         }
         blit(&shown);
-        Self { shown }
+        Self { shown, staging: false }
     }
 
     pub fn present(&mut self, next: &[u8; 1024]) {
+        if self.staging {
+            blit(next);
+            return;
+        }
         let mut selected = false;
         for (page, (old, new)) in self
             .shown

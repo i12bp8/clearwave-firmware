@@ -6,7 +6,7 @@ use super::{Key, Screen, Ui};
 
 pub const FM_PROFILES: [&[u8]; 5] = [b"Flat", b"Clean", b"Mid", b"Boost", b"Max"];
 pub const AM_PROFILES: [&[u8]; 3] = [b"Sharp", b"Stock", b"Open"];
-pub(super) const ROWS: usize = 4;
+pub(super) const ROWS: usize = 5;
 pub(super) const LEVELS: usize = 16;
 
 /// What the receiver applies at every tune.
@@ -18,6 +18,7 @@ pub struct Sound {
     pub am: u8,
     /// Mute the hiss between words.
     pub gate: bool,
+    pub narrower: bool,
 }
 
 impl Sound {
@@ -26,6 +27,7 @@ impl Sound {
         fm: 0,
         am: 0,
         gate: false,
+        narrower: false,
     };
 
     /// Register 0x48: AF gain 2 and the DAC gain ClearWave already uses.
@@ -60,6 +62,7 @@ pub(super) struct SoundPage {
     pub fm: u8,
     pub am: u8,
     pub gate: bool,
+    pub narrower: bool,
     pub row: usize,
     pub edit: Option<usize>,
 }
@@ -71,6 +74,7 @@ impl SoundPage {
             fm: 0,
             am: 0,
             gate: false,
+        narrower: false,
             row: 0,
             edit: None,
         }
@@ -89,7 +93,8 @@ impl SoundPage {
             0 => usize::from(self.level - 1),
             1 => usize::from(self.fm),
             2 => usize::from(self.am),
-            _ => usize::from(self.gate),
+            3 => usize::from(self.gate),
+            _ => usize::from(self.narrower),
         }
     }
 }
@@ -102,6 +107,7 @@ impl Ui {
             fm: s.fm,
             am: s.am,
             gate: s.gate,
+            narrower: s.narrower,
         }
     }
 
@@ -132,7 +138,8 @@ impl Ui {
         }
         match key {
             Key::Up | Key::Down => s.row = super::move_selection(s.row, ROWS, key),
-            Key::Digit(n @ 1..=4) => s.row = usize::from(n - 1),
+            Key::Digit(n @ 1..=5) => s.row = usize::from(n - 1),
+            Key::Menu if s.row == 4 => s.narrower = !s.narrower,
             Key::Menu if s.row == 3 => s.gate = !s.gate,
             Key::Menu => s.edit = Some(s.value(s.row)),
             Key::Exit => self.screen = back,

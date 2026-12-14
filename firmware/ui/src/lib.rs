@@ -3,6 +3,7 @@
 
 
 mod art;
+pub mod chirp;
 
 /// Draw text for installed apps: font 0 tiny, 1 normal, 2 big digits.
 /// Returns the x after the text.
@@ -60,6 +61,7 @@ pub enum Key {
     Star,
     Scan,
     LowerSide,
+    Held(u8),
     Function,
 }
 
@@ -84,6 +86,7 @@ pub enum Screen {
     Apps,
     /// First-start welcome: wipe to a clean ClearWave layout after M.
     Setup,
+    Log,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -375,6 +378,8 @@ pub struct Ui {
     app_input: AppInput,
     cable: u8,
     cable_at: u32,
+    /// Where EXIT leaves the cable screen: Apps for the import app, home for CHIRP.
+    cable_return: Screen,
     /// Setup: 0 asking, 1 M pressed (host starts), 2 working, 3 stopped.
     setup: u8,
     setup_progress: u8,
@@ -418,6 +423,7 @@ impl Ui {
             app_input: AppInput::Browsing,
             cable: 0,
             cable_at: 0,
+            cable_return: Screen::Apps,
             setup: 0,
             setup_progress: 0,
             now: 0,
@@ -446,6 +452,12 @@ impl Ui {
             .keys
             .tick(now, self.screen == Screen::Radio && self.entry.len == 0);
         dirty |= self.install_tick(now);
+        if matches!(self.cable_state(), Some(5..=7))
+            && now.wrapping_sub(self.cable_at) >= 20_000
+        {
+            self.art_close();
+            dirty = true;
+        }
         if self.screen == Screen::Cable
             && self.cable == 1
             && now.wrapping_sub(self.cable_at) >= 60_000
@@ -488,6 +500,67 @@ impl Ui {
     pub fn review_import(&mut self) {
         self.cable = 0;
         self.screen = Screen::Cable;
+        self.cable_return = Screen::Apps;
+    }
+
+    pub fn art_begin(&mut self) -> bool {
+        if self.screen != Screen::Radio || self.locked() || self.entry.len != 0 {
+            return false;
+        }
+        self.screen = Screen::Cable;
+        self.cable_return = Screen::Radio;
+        self.cable = 5;
+        self.cable_at = self.now;
+        true
+    }
+
+    pub fn art_review(&mut self) {
+        if self.cable_state() == Some(5) {
+            self.cable = 6;
+            self.cable_at = self.now;
+        }
+    }
+
+    pub fn art_close(&mut self) {
+        if matches!(self.cable_state(), Some(5..=7)) {
+            self.screen = Screen::Radio;
+            self.cable = 0;
+        }
+    }
+
+    /// CHIRP started an upload: ask the owner. Only local M grants access,
+    /// and nothing is written before it. Returns false when the radio is busy
+    /// on a screen the cable must not interrupt.
+    pub fn chirp_prompt(&mut self) -> bool {
+        if self.screen == Screen::Cable {
+            // Ask again after a refusal; never interrupt an import.
+            if self.cable == 4 {
+                self.cable = 0;
+                self.cable_at = self.now;
+            }
+            return self.cable == 0;
+        }
+        if matches!(self.screen, Screen::Install | Screen::Transmit | Screen::Setup | Screen::Edit) {
+            return false;
+        }
+        self.screen = Screen::Cable;
+        self.cable = 0;
+        self.cable_at = self.now;
+        self.cable_return = Screen::Radio;
+        true
+    }
+
+    /// The owner did not allow the upload in time, or refused it.
+    pub fn cable_refused(&mut self) {
+        if self.screen == Screen::Cable {
+            self.cable = 4;
+            self.cable_at = self.now;
+        }
+    }
+
+    /// Progress state of the cable screen, for the host's restart decision.
+    pub fn cable_state(&self) -> Option<u8> {
+        (self.screen == Screen::Cable).then_some(self.cable)
     }
 
     pub fn cable_open(&self) -> bool {
@@ -587,7 +660,18 @@ impl Ui {
             && self.entry.len == 0
             && matches!(key, Key::Scan | Key::LowerSide)
         {
-            return self.side_action(key == Key::Scan);
+            return self.side_action(key == Key::Scan, channels);
+        }
+        if key == Key::LowerSide && self.screen == Screen::Launcher {
+            self.open_log();
+            return None;
+        }
+        if let Key::Held(slot) = key {
+            if self.hold_enabled(slot) {
+                let action = self.keys.holds[usize::from(slot)] - 1;
+                return self.shortcut_action(usize::from(action), channels);
+            }
+            return None;
         }
         let key = if key == Key::LowerSide {
             Key::Function
@@ -607,14 +691,16 @@ impl Ui {
         }
         if self.screen == Screen::Cable {
             match key {
-                Key::Exit | Key::Function => {
+                // A finished import is about to restart the radio.
+                Key::Exit | Key::Function if self.cable != 2 => {
                     self.cable = 0;
                     self.screen = if key == Key::Exit {
-                        Screen::Apps
+                        self.cable_return
                     } else {
                         Screen::Radio
                     };
                 }
+                Key::Menu if self.cable == 6 => self.cable = 7,
                 Key::Menu if self.cable == 0 => {
                     self.cable = 1;
                     self.cable_at = self.now;
@@ -631,6 +717,7 @@ impl Ui {
             self.transmit_key(key);
             return None;
         }
+        if self.screen == Screen::Log { return self.log_key(key, channels); }
         if self.screen == Screen::Sound {
             self.sound_key(key);
             return None;
@@ -692,6 +779,7 @@ impl Ui {
                 return Some(RadioRequest::TuneFrequency { frequency_10hz });
             }
             (Screen::Radio, Key::Exit | Key::Function) if self.entry.len > 0 => self.entry.len = 0,
+
             (Screen::Launcher, Key::Scan) => {
                 self.shortcut = true;
                 self.open_apps();
