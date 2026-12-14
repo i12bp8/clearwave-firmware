@@ -16,12 +16,26 @@ Choose **Radio → Download from radio**, your cable's port, vendor **Quansheng*
 ## Upload
 
 1. Edit channels and settings, then choose **Radio → Upload to radio**.
-2. The radio shows **Allow CHIRP upload?** Press **M** within five seconds. **EXIT** refuses, and nothing changes. If you were too slow, start the upload again in CHIRP.
-3. The radio writes the channels and settings, shows **Import complete** and restarts.
+2. The radio shows **Cable import** while the blocks arrive. No key press is needed.
+3. The radio shows **Import complete** and restarts.
 
 Upload a file you downloaded from this radio. A file from another radio replaces this radio's channels, names and lists in the active bank. Keep the backup you made before installing ClearWave.
 
 **If an upload stops halfway**, the blocks before the error are already written. The radio shows *Import stopped*. Restart it, download again and check your channels before you use them.
+
+## From the command line
+
+`tools/clearwave_chirp.py` does the same without the CHIRP window. It needs CHIRP installed, since it uses CHIRP as a library. It finds the cable on its own. On first use it downloads Fusion's driver from the official release, checks its SHA-256 and keeps it in `~/.cache/clearwave`. You don't need developer mode or **Load module**.
+
+```sh
+tools/clearwave_chirp.py import channels.csv    # add or replace channels, then upload
+tools/clearwave_chirp.py import channels.csv --dry-run
+tools/clearwave_chirp.py export channels.csv    # the radio's channels as a CHIRP CSV
+tools/clearwave_chirp.py download radio.img     # opens in CHIRP desktop
+tools/clearwave_chirp.py upload radio.img
+```
+
+`import` reads the radio, sets only the channels the CSV lists (by its **Location** column) and uploads. It saves the radio's previous contents as `<csv name>-radio-before-<time>.img` next to the CSV, so you can go back with `upload`. Channels between 108 and 137 MHz get the channel's TX lock, so airband channels stay receive-only. The CSV format is CHIRP's own: export one from CHIRP or from `export`.
 
 ## What CHIRP changes
 
@@ -57,4 +71,4 @@ ClearWave also applies LCD contrast and the narrow FM receive filter. Other Fusi
 
 ## Tested
 
-`tools/check_chirp.py` runs the driver's own serial functions, unmodified, against ClearWave in the ARM emulator. It downloads, checks that a refused upload changes nothing, uploads with a simulated M press and downloads again after the restart. The complete logical download and duplicate calibration reads were checked on a connected receive-only radio using the backup client. Physical uploads and the desktop GUI remain unverified. Use `tools/radio_check.py` with a real radio to confirm reads.
+`tools/check_chirp.py` runs the driver's own serial functions, unmodified, against ClearWave in the ARM emulator. It downloads, uploads straight away without a key press (including a new channel in an empty slot) and downloads again after the restart. The complete logical download and duplicate calibration reads were checked on a connected receive-only radio using the backup client. On a physical radio, beta.13 uploads failed: new channels in empty slots were refused (*Import stopped*), because an erased slot reads as a TX-locked record, and the M prompt did not always appear. This build fixes the first and removes the prompt; physical uploads with it and the desktop GUI remain unverified. Use `tools/radio_check.py` with a real radio to confirm reads.

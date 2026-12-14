@@ -110,8 +110,6 @@ pub(crate) fn screen(
                 1 => (b"Ready for CHIRP", b"EXIT CLOSE"),
                 2 => (b"Import complete", b"RESTARTING"),
                 3 => (b"Import stopped", b"RESTART AND CHECK DATA"),
-                4 => (b"Upload refused", b"NOTHING WAS CHANGED"),
-                _ if chirp => (b"Allow CHIRP upload?", b"M ALLOW     EXIT REFUSE"),
                 _ => (b"Allow channel edits?", b"M ALLOW 60 SEC   EXIT BACK"),
             };
             centered(frame, Font::Ui, 20, title);

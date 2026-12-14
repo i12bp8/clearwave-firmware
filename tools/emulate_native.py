@@ -1250,36 +1250,20 @@ def check_receive_apps(args, image, shots, idle):
     assert rx_enable & 0x0002 == 0, f"status saw the transmitter enabled: {rx_enable:#06x}"
     assert chirp(0x7c1a, b"\0") == b"", "status accepted a payload"
     assert not link.edit_writes, "status report wrote to flash"
-    # CHIRP: the first write raises a prompt on the radio and waits for M.
+    # CHIRP: plug and play. The first write after identify is written and
+    # answered at once, with no keypad confirmation.
     session = bytes.fromhex("6a395764")
-    def wait(seconds):
-        start = link.ticks
-        while (link.ticks - start) * 50e-6 < seconds:
-            link.run(1_000_000)
     def write(offset, chunk, wait=250_000):
         return chirp(0x51d, struct.pack("<HBB", offset, len(chunk), 1) + session + chunk, wait)
     block = bytearray(link.flash[:128])
     struct.pack_into("<I", block, 0, 14552500)
     assert not write(0, block), "write accepted before identify"
+    assert not link.edit_writes, "wrote before identify"
     assert chirp(0x514, session)[:2] == b"\x15\x05"
-    assert not write(0, block, 3_000_000) and not link.edit_writes, "wrote before the owner allowed it"
-    assert status()[31] == 8, "no prompt on the radio"
-    shots["chirp_prompt"] = link.screen()
-    wait(6)                                  # CHIRP gives up after six seconds
-    shots["chirp_refused"] = link.screen()
-    assert not link.edit_writes, "refused upload wrote"
-    assert 0x51e not in dict(lab_replies(bytes(link.uart_tx))), "refused upload answered"
-    link.press("exit")
-    assert status()[31] == 0, "refusal did not return home"
-    # Retry: allow with M, then the held first block is answered.
-    assert chirp(0x514, session)[:2] == b"\x15\x05"
-    assert not write(0, block, 3_000_000)
-    link.uart_tx.clear()
-    link.press("menu")
-    link.run(40_000_000)
-    reply = bytes(b ^ bytes.fromhex("166c14e62e910d402135d5401303e980")[i % 16]
-                  for i, b in enumerate(link.uart_tx[4:-4]))
+    reply = write(0, block, 40_000_000)
     assert reply[:6] == bytes.fromhex("1e0504000000"), reply
+    assert status()[31] == 8, "no import screen on the radio"
+    shots["chirp_import"] = link.screen()
     assert link.flash[:128] == block
     # Settings CHIRP shows: read them, change squelch, screen inversion and
     # Fusion's F_LOCK (a transmit restriction ClearWave must not take from a cable).
@@ -1292,10 +1276,16 @@ def check_receive_apps(args, image, shots, idle):
     shown[0x01] = 7
     shown[0x15D] |= 0x10
     shown[0x150] = 10
+    # A new AM airband channel in an empty slot (0xFF reads as a TX-locked
+    # record; the radio must still accept it).
+    fill = next(at for at in range(128, 0x1000, 128) if link.flash[at + 112:at + 128] == b"\xff" * 16)
+    airband = struct.pack("<I", 13_110_000) + bytes(6) + b"\x10\x00\x86\xf0\x06\xff"
     for offset in range(128, 0xa178, 128):
         chunk = bytes(link.flash[offset:min(offset + 128, 0xa178)])
-        changed = offset >= 0xa000
-        if changed:
+        changed = offset >= 0xa000 or offset == fill
+        if offset == fill:
+            chunk = chunk[:112] + airband
+        elif changed:
             chunk = bytes(shown[offset - 0xa000:offset - 0xa000 + len(chunk)])
         # A changed block is staged through three sector rewrites.
         reply = write(offset, chunk, 80_000_000 if changed else 250_000)
@@ -1303,6 +1293,7 @@ def check_receive_apps(args, image, shots, idle):
     assert not write(0, block), "duplicate block accepted"
     assert not link.violations
     assert set(link.edit_writes) <= {0x0000, 0xA000, 0x14000, 0x15000}, link.edit_writes
+    assert bytes(link.flash[fill + 112:fill + 128]) == airband, "empty slot not filled"
     shots["chirp_done"] = link.screen()
     chirp(0x5dd, b"", 2_000_000)             # CHIRP's reset
     assert link.restarted, "radio did not restart after the import"
@@ -1317,8 +1308,8 @@ def check_receive_apps(args, image, shots, idle):
     st = reboot_status(after)
     assert st[10] == 7, f"squelch after import {st[10]}"
     assert after.screen() != home and not after.violations
-    print("CHIRP: first write waits for M on the radio, a refusal changes nothing, an allowed upload "
-          "applies channels and settings, keeps transmit settings radio-only and restarts on reset.")
+    print("CHIRP: uploads start without a key press, fill empty channel slots, apply settings, "
+          "keep transmit settings radio-only and restart on reset.")
     if not full:
         print("Standalone fixtures lack the optional FM package.")
         return

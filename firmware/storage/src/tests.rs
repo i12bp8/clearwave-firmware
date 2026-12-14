@@ -568,6 +568,27 @@ fn chirp_stream_skips_unchanged_data_and_checks_records() {
 }
 
 #[test]
+fn chirp_fills_an_empty_channel_slot() {
+    // An erased slot reads 0xFF, which has the transmit-lock bit set. It is not
+    // a locked channel, so a new airband channel without the lock is accepted.
+    let mut f = writable();
+    let mut s = Storage::open(&mut f).unwrap();
+    let mut block = [0; 128];
+    let at = (0..0x0c80u16).step_by(128).find(|&at| {
+        s.read_logical(at, &mut block) && block[112..] == [0xFF; 16]
+    });
+    let at = at.expect("fixture has an empty channel slot");
+    let mut record = [0u8; 16];
+    record[..4].copy_from_slice(&13_110_000u32.to_le_bytes()); // 131.100 MHz
+    record[10] = 0x10; // AM
+    record[12] = 0x86;
+    block[112..].copy_from_slice(&record);
+    assert!(s.import_block(at, &block));
+    let mut back = [0; 128];
+    assert!(s.read_logical(at, &mut back) && back == block);
+}
+
+#[test]
 fn chirp_stores_vfo_list_names_and_settings() {
     let mut f = writable();
     let mut s = Storage::open(&mut f).unwrap();

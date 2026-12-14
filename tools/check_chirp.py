@@ -6,8 +6,7 @@ The driver (`f4hwn.chirp.v7.0.0.py` from the Fusion 7.0.0 release, GPL) is
 loaded from the local reference directory, not copied into this repository.
 Its serial functions run unmodified: hello, the full download, the upload with
 its final reset. Only CHIRP's GUI and data-model libraries are stubbed, which
-the wire protocol does not use. A simulated owner presses M when the radio
-asks. Usage:
+the wire protocol does not use. Uploads need no key press on the radio. Usage:
 
     tools/check_chirp.py target/clearwave-native.bin target/thumbv6m-none-eabi/release/clearwave-native
 """
@@ -71,19 +70,13 @@ def stub_chirp():
 
 
 class Pipe:
-    """A pyserial-like port into the emulated radio, with a simulated owner."""
-    def __init__(self, radio, owner_delay_s=1.5):
+    """A pyserial-like port into the emulated radio."""
+    def __init__(self, radio):
         self.radio = radio
         self.rx = bytearray()
         self.timeout = 6.0
-        self.owner_delay = owner_delay_s
-        self.prompted_at = None
-        self.allowed = False
-        self.writes = 0
 
     def write(self, data):
-        if data[:2] == b"\xab\xcd":
-            self.writes += 1
         self.radio.serial_send(data)
         return len(data)
 
@@ -91,22 +84,10 @@ class Pipe:
         start = self.radio.ticks
         while len(self.rx) < n and (self.radio.ticks - start) * TICK_S < self.timeout:
             self.radio.run(200_000)
-            self.owner()
-            # Keep everything the radio sent, including during the key press.
             self.rx += self.radio.uart_tx
             self.radio.uart_tx.clear()
         out, self.rx = bytes(self.rx[:n]), self.rx[n:]
         return out
-
-    def owner(self):
-        """Press M once the radio shows the CHIRP prompt (screen 8)."""
-        if self.allowed or self.owner_delay is None:
-            return
-        if self.prompted_at is None:
-            self.prompted_at = self.radio.ticks
-        elif (self.radio.ticks - self.prompted_at) * TICK_S >= self.owner_delay:
-            self.radio.press("menu")
-            self.allowed = True
 
 
 def load_driver(path):
@@ -136,7 +117,7 @@ def main():
                                   upload_calibration=False)
 
     # Download: no prompt, the whole 0xB190-byte map, as CHIRP reads it.
-    state.pipe = Pipe(radio, owner_delay_s=None)
+    state.pipe = Pipe(radio)
     eeprom = bytearray(driver.do_download(state))
     # The driver reads whole 128-byte blocks past MEM_SIZE.
     assert len(eeprom) >= driver.MEM_SIZE, len(eeprom)
@@ -148,26 +129,21 @@ def main():
     print(f"Download: {len(eeprom)} bytes, firmware {state.FIRMWARE_VERSION!r}, squelch {squelch}.")
 
     # Edit like a CHIRP user: rename channel 3, move it to 446.00625 MHz,
-    # change squelch and screen inversion, and try to unlock all bands.
+    # add an AM airband channel in an empty slot, change squelch and screen
+    # inversion, and try to unlock all bands.
     struct.pack_into("<I", eeprom, 2 * 16, 44_600_625)
     eeprom[0x4000 + 2 * 16:0x4000 + 2 * 16 + 16] = b"PMR TEST".ljust(16, b"\0")
+    empty = next(i for i in range(200) if eeprom[i * 16:i * 16 + 16] == b"\xff" * 16)
+    airband = struct.pack("<I", 13_110_000) + bytes(6) + b"\x10\x00\x86\xf0\x06\xff"
+    eeprom[empty * 16:empty * 16 + 16] = airband
+    eeprom[0x4000 + empty * 16:0x4000 + empty * 16 + 16] = b"BRU W LOW".ljust(16, b"\0")
     eeprom[0xA001] = 8 if squelch != 8 else 5
     eeprom[0xA15D] ^= 0x10
     eeprom[0xA150] = 10
     state.get_mmap = lambda: bytes(eeprom)
 
-    # A refused upload: the owner never presses M. CHIRP reports an error.
-    state.pipe = Pipe(radio, owner_delay_s=None)
-    try:
-        driver.do_upload(state)
-        raise AssertionError("upload succeeded without the owner")
-    except RadioError as error:
-        print(f"Refused upload: CHIRP reported {error!r}; nothing written: {not radio.edit_writes}.")
-    assert not radio.edit_writes
-    radio.press("exit")
-
-    # Allowed upload: the owner presses M 1.5 s after CHIRP starts.
-    state.pipe = Pipe(radio, owner_delay_s=1.5)
+    # Upload straight after the download, as CHIRP users do. No key press.
+    state.pipe = Pipe(radio)
     assert driver.do_upload(state) is True
     radio.run(10_000_000)
     assert radio.restarted, "no restart after CHIRP's reset"
@@ -176,10 +152,11 @@ def main():
 
     after = emu.Radio(image, str(args.elf), bytearray(radio.flash))
     after.run(43_000_000)
-    state.pipe = Pipe(after, owner_delay_s=None)
+    state.pipe = Pipe(after)
     again = bytearray(driver.do_download(state))
     assert again[2 * 16:2 * 16 + 4] == struct.pack("<I", 44_600_625)
     assert again[0x4000 + 2 * 16:0x4000 + 2 * 16 + 8] == b"PMR TEST"
+    assert again[empty * 16:empty * 16 + 16] == airband, "airband channel in an empty slot"
     assert again[0xA001] == eeprom[0xA001], (again[0xA001], eeprom[0xA001])
     assert again[0xA15D] & 0x10 == eeprom[0xA15D] & 0x10, "screen inversion"
     assert again[0xA150] == 10, "Fusion byte kept as written"

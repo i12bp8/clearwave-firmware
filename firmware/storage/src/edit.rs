@@ -390,8 +390,9 @@ impl<F: FlashWrite> Storage<F> {
                 if record == prior || record == [255; 16] {
                     continue;
                 }
-                // Remote edits cannot clear a channel's band interlock.
-                if prior[12] & 0x40 != 0 && record[12] & 0x40 == 0 {
+                // Remote edits cannot clear a channel's transmit lock. An empty
+                // slot (all 0xFF) is not a locked channel: CHIRP may fill it.
+                if prior != [255; 16] && prior[12] & 0x40 != 0 && record[12] & 0x40 == 0 {
                     return false;
                 }
                 let freq = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);

@@ -463,6 +463,10 @@ impl Ui {
             && now.wrapping_sub(self.cable_at) >= 60_000
         {
             self.cable = 0;
+            if self.cable_return == Screen::Radio {
+                // A CHIRP upload went quiet: nothing to allow, go home.
+                self.screen = Screen::Radio;
+            }
             dirty = true;
         }
         dirty
@@ -528,34 +532,22 @@ impl Ui {
         }
     }
 
-    /// CHIRP started an upload: ask the owner. Only local M grants access,
-    /// and nothing is written before it. Returns false when the radio is busy
-    /// on a screen the cable must not interrupt.
-    pub fn chirp_prompt(&mut self) -> bool {
-        if self.screen == Screen::Cable {
-            // Ask again after a refusal; never interrupt an import.
-            if self.cable == 4 {
-                self.cable = 0;
-                self.cable_at = self.now;
-            }
-            return self.cable == 0;
-        }
-        if matches!(self.screen, Screen::Install | Screen::Transmit | Screen::Setup | Screen::Edit) {
+    /// CHIRP started an upload. Plug and play: the import screen opens and
+    /// the first block is written at once, with no keypad confirmation.
+    /// Returns false while the radio is on a screen the cable must not
+    /// interrupt, a boot image is arriving, or a finished import is about to
+    /// restart the radio.
+    pub fn chirp_begin(&mut self) -> bool {
+        if matches!(self.screen, Screen::Install | Screen::Transmit | Screen::Setup | Screen::Edit)
+            || matches!(self.cable_state(), Some(2) | Some(5..=7))
+        {
             return false;
         }
         self.screen = Screen::Cable;
-        self.cable = 0;
+        self.cable = 1;
         self.cable_at = self.now;
         self.cable_return = Screen::Radio;
         true
-    }
-
-    /// The owner did not allow the upload in time, or refused it.
-    pub fn cable_refused(&mut self) {
-        if self.screen == Screen::Cable {
-            self.cable = 4;
-            self.cable_at = self.now;
-        }
     }
 
     /// Progress state of the cable screen, for the host's restart decision.

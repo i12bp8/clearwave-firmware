@@ -55,8 +55,6 @@ mod app {
     const BATTERY_MS: u32 = 2_000;
     /// Settings reach flash this long after the last key press, like Fusion.
     const SAVE_IDLE_MS: u32 = 2_000;
-    /// How long CHIRP's first block waits for the owner. CHIRP gives up at 6 s.
-    const CHIRP_WAIT_MS: u32 = 5_500;
     /// A finished import restarts this long after the last block unless CHIRP
     /// asks sooner. Settings are saved before.
     const RESTART_MS: u32 = 3_000;
@@ -679,10 +677,8 @@ mod app {
         let mut art_page = 0u8;
         let mut uploading = false;
         let mut import_started = false;
-        // CHIRP identified itself and may ask the owner to allow an upload.
+        // CHIRP identified itself in the startup bank and may upload.
         let mut chirp_ok = false;
-        // CHIRP's first block, held unanswered while the owner decides.
-        let mut chirp_first: Option<(u8, [u8; clearwave_ui::serial::MAX_READ], u32)> = None;
         // A finished import restarts the radio on CHIRP's reset or shortly after.
         let mut restart_at: Option<u32> = None;
         let boot_bank = radio.catalog().active_bank();
@@ -839,7 +835,7 @@ mod app {
                         }
                         Some(Request::ArtBegin(crc)) => {
                             let ok = set_up && !import_started && install.is_none()
-                                && !display.staging && chirp_first.is_none()
+                                && !display.staging
                                 && storage.layout() == clearwave_storage::Layout::Fusion
                                 && ui.art_begin();
                             if ok {
@@ -1109,18 +1105,19 @@ mod app {
                             last_input = now;
                         }
                         Some(Request::Write { offset: 0, session: s, size, data })
-                            if !ui.cable_open()
-                                && chirp_ok
-                                && chirp_first.is_none()
-                                && session == Some(s)
-                                && set_up =>
+                            if !ui.cable_open() && chirp_ok && !display.staging && session == Some(s) && set_up =>
                         {
-                            // Hold CHIRP's first block unanswered while the owner
-                            // decides on the keypad. Nothing is written before M.
-                            if ui.chirp_prompt() {
-                                chirp_first = Some((size, data, now));
-                                dirty = true;
+                            // CHIRP starts an upload: plug and play, no keypad
+                            // confirmation. Every block still passes the import
+                            // checks; transmit settings are never taken from it.
+                            if ui.chirp_begin() {
+                                uploading = true;
+                                import_block(
+                                    storage, port, &mut ui, &mut radio.squelch, &mut journal, 0, &data[..usize::from(size)],
+                                    &mut next_block, &mut import_started, &mut uploading, &mut restart_at, now,
+                                );
                             }
+                            dirty = true;
                         }
                         Some(Request::Write {
                             offset,
@@ -1215,24 +1212,6 @@ mod app {
                             }
                         }
                         _ => {}
-                    }
-                }
-                if let Some((size, data, at)) = chirp_first {
-                    if ui.cable_open() {
-                        chirp_first = None;
-                        uploading = chirp_ok;
-                        if uploading {
-                            import_block(
-                                storage, port, &mut ui, &mut radio.squelch, &mut journal, 0, &data[..usize::from(size)],
-                                &mut next_block, &mut import_started, &mut uploading, &mut restart_at, now,
-                            );
-                        }
-                        dirty = true;
-                    } else if now.wrapping_sub(at) > CHIRP_WAIT_MS || ui.cable_state() != Some(0) {
-                        // CHIRP gives up after six seconds; say nothing changed.
-                        chirp_first = None;
-                        ui.cable_refused();
-                        dirty = true;
                     }
                 }
                 if let Some(request) = lab_request {
