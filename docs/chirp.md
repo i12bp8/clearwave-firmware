@@ -11,7 +11,7 @@ ClearWave has its own CHIRP driver, [`tools/chirp-driver/uvk5_clearwave.py`](../
 
 The driver has not been submitted to CHIRP yet ([plan](../tools/chirp-driver/UPSTREAMING.md)). Once CHIRP ships it, steps 2 and 3 go away.
 
-**With Fusion's driver instead:** load `f4hwn.chirp.v7.0.0.py` from the [Fusion 7.0.0 release](https://github.com/armel/uv-k1-k5v3-firmware-custom/releases/tag/v7.0.0) the same way and choose model **UV-K1 & UV-K5 V3 (F4HWN)**. It shows Fusion's transmit settings, which ClearWave ignores, and leaves calibration upload to you to keep off. Images from the two drivers do not open in each other.
+**With Fusion's driver instead:** load `f4hwn.chirp.v7.0.0.py` from the [Fusion 7.0.0 release](https://github.com/armel/uv-k1-k5v3-firmware-custom/releases/tag/v7.0.0) the same way and choose model **UV-K1 & UV-K5 V3 (F4HWN)**. It shows Fusion's transmit settings, which ClearWave ignores, leaves calibration upload to you to keep off, gives up on the first lost block and leaves new channels in empty rows marked as not scannable. Images from the two drivers do not open in each other.
 
 ## Download
 
@@ -26,11 +26,13 @@ Choose **Radio → Download from radio**, your cable's port, vendor **Quansheng*
 
 Upload a file you downloaded from this radio. A file from another radio replaces this radio's channels, names and lists in the active bank. Keep the backup you made before installing ClearWave.
 
+**Lost blocks.** On a real radio the programming cable occasionally drops a block; the radio keeps showing *Ready for CHIRP* and waits for it. ClearWave's driver sends such a block again, up to four times. Fusion's driver gives up at the first one.
+
 **If an upload stops halfway**, the blocks before the error are already written. The radio shows *Import stopped*. Restart it, download again and check your channels before you use them.
 
 ## From the command line
 
-`tools/clearwave_chirp.py` does the same without the CHIRP window. It needs CHIRP installed, since it uses CHIRP as a library. It finds the cable on its own. On first use it downloads Fusion's driver from the official release, checks its SHA-256 and keeps it in `~/.cache/clearwave`. You don't need developer mode or **Load module**. It still uses Fusion's driver. Moving it to ClearWave's driver is planned.
+`tools/clearwave_chirp.py` does the same without the CHIRP window. It needs CHIRP installed, since it uses CHIRP as a library. It finds the cable on its own. It uses ClearWave's driver: from a checkout it loads `tools/chirp-driver/uvk5_clearwave.py`; run on its own it downloads a pinned copy from GitHub, checks its SHA-256 and keeps it in `~/.cache/clearwave`. You don't need developer mode or **Load module**.
 
 ```sh
 tools/clearwave_chirp.py import channels.csv    # add or replace channels, then upload
@@ -41,7 +43,7 @@ tools/clearwave_chirp.py download radio.img     # opens in CHIRP desktop
 tools/clearwave_chirp.py upload radio.img
 ```
 
-`import` reads the radio, sets only the channels the CSV lists (by its **Location** column) and uploads. It saves the radio's previous contents as `<csv name>-radio-before-<time>.img` next to the CSV, so you can go back with `upload`. Channels between 108 and 137 MHz get the channel's TX lock, so airband channels stay receive-only. The CSV format is CHIRP's own: export one from CHIRP or from `export`. `--scan-list N` (1–24) puts the imported channels in that list and clears the attribute's unused top bits, which the driver leaves set in formerly empty rows and ClearWave reads as not scannable. `--list-name` names the list (up to three letters). A block the radio does not answer is sent again, up to four times; on a real radio the cable occasionally drops one.
+`import` reads the radio, sets only the channels the CSV lists (by its **Location** column) and uploads. It saves the radio's previous contents as `<csv name>-radio-before-<time>.img` next to the CSV, so you can go back with `upload`. Channels between 108 and 137 MHz get the channel's TX lock, so airband channels stay receive-only. The CSV format is CHIRP's own: export one from CHIRP or from `export`. `--scan-list N` (1–24) puts the imported channels in that list, and `--list-name` names the list (up to three letters).
 
 ## What CHIRP changes
 

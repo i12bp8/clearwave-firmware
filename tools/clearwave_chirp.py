@@ -8,10 +8,10 @@
     tools/clearwave_chirp.py upload radio.img         # CHIRP image -> radio
 
 Needs CHIRP installed (it is used as a library) and the cable plugged in.
-The port is found on its own; pass --port to choose. Fusion 7.0.0's CHIRP
-driver (GPL, by its authors) is downloaded from the official Fusion release
-on first use, checked against a pinned SHA-256 and kept in ~/.cache/clearwave.
-It is never copied into this repository.
+The port is found on its own; pass --port to choose. It uses ClearWave's own
+CHIRP driver, tools/chirp-driver/uvk5_clearwave.py. Run from a checkout, it
+uses that file; run on its own, it downloads the pinned copy from GitHub,
+checks its SHA-256 and keeps it in ~/.cache/clearwave.
 
 The radio needs no key press. It still refuses calibration, impossible
 frequencies, clearing a channel's transmit lock and every transmit setting;
@@ -28,15 +28,13 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
-import time
 import urllib.request
 
-DRIVER_NAME = "f4hwn.chirp.v7.0.0.py"
-DRIVER_URL = ("https://github.com/armel/uv-k1-k5v3-firmware-custom/releases/download/v7.0.0/"
-              + DRIVER_NAME)
-DRIVER_SHA256 = "8eb622ec4a4eeaa26cf77ef878022e066b3d674d9fa214bf99c889571b9f4f41"
-MODEL = "UV-K1 & UV-K5 V3 (F4HWN)"
-AIRBAND = (108_000_000, 137_000_000)
+DRIVER_NAME = "uvk5_clearwave.py"
+DRIVER_COMMIT = "38f10a6a010b4e0220b921db67c977e2853e2af0"
+DRIVER_URL = (f"https://raw.githubusercontent.com/i12bp8/clearwave-firmware/{DRIVER_COMMIT}"
+              f"/tools/chirp-driver/{DRIVER_NAME}")
+DRIVER_SHA256 = "25fde98c174cc8248ec57488da89bcbf5476e56c9c2d4bbca3c6dd010073d890"
 CHIRP_IMG_MAGIC = b"\x00\xffchirp\xeeimg\x00\x01"
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -58,12 +56,12 @@ def chirp_modules():
 def driver_path(explicit):
     if explicit:
         return Path(explicit)
-    local = ROOT / ".reference/recovery" / DRIVER_NAME
+    local = Path(__file__).resolve().parent / "chirp-driver" / DRIVER_NAME
     if local.is_file():
         return local
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "clearwave" / DRIVER_NAME
-    if not cache.is_file():
-        print(f"Downloading Fusion's CHIRP driver from the official release...", file=sys.stderr)
+    if not cache.is_file() or hashlib.sha256(cache.read_bytes()).hexdigest() != DRIVER_SHA256:
+        print("Downloading ClearWave's CHIRP driver...", file=sys.stderr)
         req = urllib.request.Request(DRIVER_URL, headers={"User-Agent": "clearwave-chirp"})
         with urllib.request.urlopen(req, timeout=30) as res:
             data = res.read(2_000_000)
@@ -75,17 +73,14 @@ def driver_path(explicit):
 
 
 def load_driver(path):
-    if hashlib.sha256(path.read_bytes()).hexdigest() != DRIVER_SHA256:
-        fail(f"{path} is not Fusion 7.0.0's CHIRP driver (SHA-256 mismatch)")
     chirp_common, _, _ = chirp_modules()
-    spec = importlib.util.spec_from_file_location("clearwave_f4hwn", path)
+    spec = importlib.util.spec_from_file_location("clearwave_driver", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    for value in vars(module).values():
-        if (isinstance(value, type) and issubclass(value, chirp_common.CloneModeRadio)
-                and getattr(value, "MODEL", None) == MODEL):
-            return module, value
-    fail("the driver has no UV-K5 V3 (F4HWN) radio class")
+    cls = getattr(module, "ClearWaveUVK5V3Radio", None)
+    if not (isinstance(cls, type) and issubclass(cls, chirp_common.CloneModeRadio)):
+        fail(f"{path} is not ClearWave's CHIRP driver")
+    return module, cls
 
 
 def find_port(explicit):
@@ -116,7 +111,6 @@ class Radio:
         self.pipe = serial.Serial(self.port, 38400, timeout=6)
         self.radio = cls(self.pipe)
         self.radio.status_fn = progress
-        self.radio.upload_calibration = False
 
     def download(self):
         self.radio.sync_in()
@@ -129,35 +123,13 @@ class Radio:
         self.radio.process_mmap()
 
     def upload(self):
-        """Write 0x0000-0xA178 in order with the driver's own frame functions.
-
-        A block that gets no reply is sent again, up to SENDS times in all. On the K-plug a frame
-        is occasionally lost (the radio still shows Ready for CHIRP and waits
-        for that block). A block the radio refused is not accepted twice: it
-        has already stopped the import, so the resend fails too and we stop.
-        """
-        m = self.module
-        image = self.radio.get_mmap().get_packed()
-        m._sayhello(self.pipe)
-        total = m.PROG_SIZE
-        for addr in range(0, total, m.MEM_BLOCK):
-            block = image[addr:min(addr + m.MEM_BLOCK, total)]
-            for attempt in range(1, SENDS + 1):
-                try:
-                    m._writemem(self.pipe, block, addr)
-                    break
-                except Exception as error:
-                    if attempt == SENDS:
-                        print(file=sys.stderr)
-                        fail(f"upload stopped at 0x{addr:04X} ({error}). Restart the radio before "
-                             f"trying again; blocks before 0x{addr:04X} may already be written.")
-                    print(f"\rNo reply to block 0x{addr:04X}; sending it again ({attempt + 1}/{SENDS}).",
-                          file=sys.stderr)
-                    time.sleep(0.5)
-                    self.pipe.reset_input_buffer()
-            print(f"\rUploading to radio: {100 * (addr + len(block)) // total:3d}%", end="",
-                  file=sys.stderr, flush=True)
-        m._resetradio(self.pipe)
+        # The driver resends a block the cable lost, up to four times.
+        try:
+            self.radio.sync_out()
+        except Exception as error:
+            print(file=sys.stderr)
+            fail(f"upload stopped ({error}). Restart the radio before trying again; "
+                 "blocks before the error may already be written.")
         print("\rUploaded. The radio shows Import complete and restarts.        ", file=sys.stderr)
 
 
@@ -165,23 +137,12 @@ def stamp():
     return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
-# Copies of one block sent before giving up; the K-plug loses some frames.
-SENDS = 4
-ATTRIBUTES = 0x8000
 LIST_NAMES = 0x880E
 
 
-def set_scan_list(radio, number, scan_list, name=None):
-    """Put memory `number` in scan list 1-24 and clear the attribute's unused
-    top bits, which the driver leaves set when it fills an erased slot (ClearWave
-    reads bit 7 as not scannable)."""
-    at = ATTRIBUTES + 2 * (number - 1)
-    mmap = radio.get_mmap()
-    band = mmap[at][0] & 0x1F
-    mmap[at] = bytes([band, scan_list])
-    if name:
-        label = LIST_NAMES + 4 * (scan_list - 1)
-        mmap[label] = name.encode("ascii")[:3].ljust(4, b"\0")
+def name_scan_list(radio, scan_list, name):
+    """Give scan list 1-24 a name of up to three letters."""
+    radio.get_mmap()[LIST_NAMES + 4 * (scan_list - 1)] = name.upper().encode("ascii")[:3].ljust(4, b"\0")
 
 
 def apply_csv(radio, path, scan_list=None, list_name=None):
@@ -200,31 +161,29 @@ def apply_csv(radio, path, scan_list=None, list_name=None):
         if not lo <= number <= hi:
             problems.append(f"Location {number}: outside {lo}-{hi}")
             continue
-        if mem.power is not None:
-            # The driver matches power by label; map a CSV value to its level.
-            same = [level for level in levels if str(level) == str(mem.power)]
-            mem.power = same[0] if same else min(
-                levels[1:], key=lambda level: abs(float(level) - float(mem.power)))
+        if mem.power is not None and str(mem.power) not in map(str, levels):
+            mem.power = min(levels, key=lambda level: abs(float(level) - float(mem.power)))
         errors = [str(e) for e in radio.validate_memory(mem)]
         if errors:
             problems.append(f"Location {number} ({mem.name}): " + "; ".join(errors))
             continue
+        # The driver sets the TX lock on airband channels itself.
         radio.set_memory(mem)
-        if AIRBAND[0] <= mem.freq <= AIRBAND[1]:
-            # Receive-only by design: set the channel's TX lock on airband.
-            mem = radio.get_memory(number)
-            mem.extra["txLock"].value = 1
-            radio.set_memory(mem)
         if scan_list:
-            set_scan_list(radio, number, scan_list, list_name)
+            # A new channel has the driver's fields only once it is stored.
+            mem = radio.get_memory(number)
+            mem.extra["scan_list"].value = str(scan_list)
+            radio.set_memory(mem)
         changed.append(f"{number:4d} {mem.name:<10} {mem.freq / 1e6:11.5f} MHz {mem.mode}")
+    if scan_list and list_name and changed:
+        name_scan_list(radio, scan_list, list_name)
     return changed, problems
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", help="serial port (found automatically)")
-    parser.add_argument("--driver", help="path to f4hwn.chirp.v7.0.0.py (downloaded automatically)")
+    parser.add_argument("--driver", help="path to uvk5_clearwave.py (found or downloaded automatically)")
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("import", help="add or replace channels from a CHIRP CSV and upload")
     p.add_argument("csv", type=Path)
@@ -266,8 +225,8 @@ def main():
         image = args.image.read_bytes()
         # CHIRP desktop appends metadata after the raw map in its .img files.
         image = image.split(CHIRP_IMG_MAGIC, 1)[0]
-        if len(image) < r.module.PROG_SIZE:
-            fail(f"{args.image} is not a UV-K5 V3 (F4HWN) image ({len(image)} bytes)")
+        if len(image) != r.module.MEM_SIZE:
+            fail(f"{args.image} is not a ClearWave image ({len(image)} bytes, expected {r.module.MEM_SIZE})")
         r.load(image)
         r.upload()
     else:
