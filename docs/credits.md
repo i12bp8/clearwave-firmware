@@ -9,7 +9,7 @@ ClearWave is built on the research of **[F4HWN Fusion](https://github.com/armel/
 - ClearWave stores its data in Fusion 7.0.0's memory and flash format: channel records, names, attributes, scan lists, VFOs, the settings block, banks, the calibration location and the app slots. First-start setup erases the contents (calibration stays); the shared format is what lets channel lists saved from Fusion be imported afterwards.
 - The cable protocol (identity, logical reads and writes, reset) and screen mirroring follow Fusion's UART and K5Viewer handlers. CHIRP programs ClearWave with Fusion's own [CHIRP driver](https://github.com/armel/uv-k1-k5v3-firmware-custom/releases/tag/v7.0.0) (GPL), which `tools/clearwave_chirp.py` downloads from Fusion's release rather than copying.
 - Armel's [UV Studio](https://github.com/armel/armel.github.io/tree/main/uvstudio) informed the browser installer, backups and the stock-firmware map.
-- Fusion 7.0.0 is the reference for menu defaults, keypad behaviour and transmit options such as F Lock, power levels and time limits, and the documented recovery firmware.
+- Fusion 7.0.0 is the reference for menu defaults, keypad behaviour and transmit power levels and time-limit steps, and the documented recovery firmware.
 
 ClearWave runs its own startup code and drivers. Register layouts were checked against the Puya PY32F071 device headers, credited to Puya and STMicroelectronics under BSD-3-Clause.
 

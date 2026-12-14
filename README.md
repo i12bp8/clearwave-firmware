@@ -104,7 +104,7 @@ ClearWave would not exist without **[F4HWN Fusion](https://github.com/armel/uv-k
 - **Memory and flash layout.** ClearWave stores its data in Fusion 7.0.0's format: channel records, names, attributes, scan lists, VFOs, settings block, banks, calibration location and app slots. First-start setup erases the radio's channels, settings, apps and logs (calibration stays), but because the format is the same, channel lists saved from Fusion can be imported again afterwards and the same backup tools can read the radio.
 - **Cable protocol.** Identity, logical reads and writes, and the reset follow Fusion's handler, and screen mirroring follows its K5Viewer support. CHIRP talks to ClearWave through [Fusion's own CHIRP driver](https://github.com/armel/uv-k1-k5v3-firmware-custom/releases/tag/v7.0.0), unchanged.
 - **[UV Studio](https://github.com/armel/armel.github.io/tree/main/uvstudio)** shaped the browser installer, backups and the stock-firmware map.
-- **Fusion 7.0.0 as the reference** for menu defaults, keypad behaviour and transmit options such as F Lock, power levels and time limits, and as the documented way back to a known-good firmware.
+- **Fusion 7.0.0 as the reference** for menu defaults, keypad behaviour and transmit power levels and time-limit steps, and as the documented way back to a known-good firmware.
 
 ClearWave's startup code, drivers, UI and package format are independently written in Rust, and Fusion overlay apps don't run on it. Thank you, Armel and everyone who contributed to Fusion. See [credits](docs/credits.md) and [sources and acknowledgements](THIRD_PARTY_NOTICES.md).
 
