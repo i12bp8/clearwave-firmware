@@ -28,6 +28,7 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
+import time
 import urllib.request
 
 DRIVER_NAME = "f4hwn.chirp.v7.0.0.py"
@@ -130,7 +131,7 @@ class Radio:
     def upload(self):
         """Write 0x0000-0xA178 in order with the driver's own frame functions.
 
-        A block that gets no reply is sent once more. On the K-plug a frame
+        A block that gets no reply is sent again, up to SENDS times in all. On the K-plug a frame
         is occasionally lost (the radio still shows Ready for CHIRP and waits
         for that block). A block the radio refused is not accepted twice: it
         has already stopped the import, so the resend fails too and we stop.
@@ -141,16 +142,18 @@ class Radio:
         total = m.PROG_SIZE
         for addr in range(0, total, m.MEM_BLOCK):
             block = image[addr:min(addr + m.MEM_BLOCK, total)]
-            for attempt in (1, 2):
+            for attempt in range(1, SENDS + 1):
                 try:
                     m._writemem(self.pipe, block, addr)
                     break
                 except Exception as error:
-                    if attempt == 2:
+                    if attempt == SENDS:
                         print(file=sys.stderr)
                         fail(f"upload stopped at 0x{addr:04X} ({error}). Restart the radio before "
                              f"trying again; blocks before 0x{addr:04X} may already be written.")
-                    print(f"\rNo reply to block 0x{addr:04X}; sending it once more.   ", file=sys.stderr)
+                    print(f"\rNo reply to block 0x{addr:04X}; sending it again ({attempt + 1}/{SENDS}).",
+                          file=sys.stderr)
+                    time.sleep(0.5)
                     self.pipe.reset_input_buffer()
             print(f"\rUploading to radio: {100 * (addr + len(block)) // total:3d}%", end="",
                   file=sys.stderr, flush=True)
@@ -162,6 +165,8 @@ def stamp():
     return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
+# Copies of one block sent before giving up; the K-plug loses some frames.
+SENDS = 4
 ATTRIBUTES = 0x8000
 LIST_NAMES = 0x880E
 
