@@ -128,13 +128,33 @@ class Radio:
         self.radio.process_mmap()
 
     def upload(self):
-        self.radio.upload_calibration = False
-        try:
-            self.radio.sync_out()
-        except Exception as error:
-            print(file=sys.stderr)
-            fail(f"upload stopped ({error}). Restart the radio, then run the command again; "
-                 "blocks before the error may already be written.")
+        """Write 0x0000-0xA178 in order with the driver's own frame functions.
+
+        A block that gets no reply is sent once more. On the K-plug a frame
+        is occasionally lost (the radio still shows Ready for CHIRP and waits
+        for that block). A block the radio refused is not accepted twice: it
+        has already stopped the import, so the resend fails too and we stop.
+        """
+        m = self.module
+        image = self.radio.get_mmap().get_packed()
+        m._sayhello(self.pipe)
+        total = m.PROG_SIZE
+        for addr in range(0, total, m.MEM_BLOCK):
+            block = image[addr:min(addr + m.MEM_BLOCK, total)]
+            for attempt in (1, 2):
+                try:
+                    m._writemem(self.pipe, block, addr)
+                    break
+                except Exception as error:
+                    if attempt == 2:
+                        print(file=sys.stderr)
+                        fail(f"upload stopped at 0x{addr:04X} ({error}). Restart the radio before "
+                             f"trying again; blocks before 0x{addr:04X} may already be written.")
+                    print(f"\rNo reply to block 0x{addr:04X}; sending it once more.   ", file=sys.stderr)
+                    self.pipe.reset_input_buffer()
+            print(f"\rUploading to radio: {100 * (addr + len(block)) // total:3d}%", end="",
+                  file=sys.stderr, flush=True)
+        m._resetradio(self.pipe)
         print("\rUploaded. The radio shows Import complete and restarts.        ", file=sys.stderr)
 
 
