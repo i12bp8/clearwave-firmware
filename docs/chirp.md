@@ -29,13 +29,14 @@ Upload a file you downloaded from this radio. A file from another radio replaces
 
 ```sh
 tools/clearwave_chirp.py import channels.csv    # add or replace channels, then upload
+tools/clearwave_chirp.py import channels.csv --scan-list 2 --list-name AIR
 tools/clearwave_chirp.py import channels.csv --dry-run
 tools/clearwave_chirp.py export channels.csv    # the radio's channels as a CHIRP CSV
 tools/clearwave_chirp.py download radio.img     # opens in CHIRP desktop
 tools/clearwave_chirp.py upload radio.img
 ```
 
-`import` reads the radio, sets only the channels the CSV lists (by its **Location** column) and uploads. It saves the radio's previous contents as `<csv name>-radio-before-<time>.img` next to the CSV, so you can go back with `upload`. Channels between 108 and 137 MHz get the channel's TX lock, so airband channels stay receive-only. The CSV format is CHIRP's own: export one from CHIRP or from `export`.
+`import` reads the radio, sets only the channels the CSV lists (by its **Location** column) and uploads. It saves the radio's previous contents as `<csv name>-radio-before-<time>.img` next to the CSV, so you can go back with `upload`. Channels between 108 and 137 MHz get the channel's TX lock, so airband channels stay receive-only. The CSV format is CHIRP's own: export one from CHIRP or from `export`. `--scan-list N` (1–24) puts the imported channels in that list and clears the attribute's unused top bits, which the driver leaves set in formerly empty rows and ClearWave reads as not scannable. `--list-name` names the list (up to three letters). A block the radio does not answer is sent again, up to four times; on a real radio the cable occasionally drops one.
 
 ## What CHIRP changes
 
