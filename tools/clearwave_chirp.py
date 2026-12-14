@@ -162,7 +162,24 @@ def stamp():
     return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
-def apply_csv(radio, path):
+ATTRIBUTES = 0x8000
+LIST_NAMES = 0x880E
+
+
+def set_scan_list(radio, number, scan_list, name=None):
+    """Put memory `number` in scan list 1-24 and clear the attribute's unused
+    top bits, which the driver leaves set when it fills an erased slot (ClearWave
+    reads bit 7 as not scannable)."""
+    at = ATTRIBUTES + 2 * (number - 1)
+    mmap = radio.get_mmap()
+    band = mmap[at][0] & 0x1F
+    mmap[at] = bytes([band, scan_list])
+    if name:
+        label = LIST_NAMES + 4 * (scan_list - 1)
+        mmap[label] = name.encode("ascii")[:3].ljust(4, b"\0")
+
+
+def apply_csv(radio, path, scan_list=None, list_name=None):
     chirp_common, _, generic_csv = chirp_modules()
     source = generic_csv.CSVRadio(str(path))
     features = radio.get_features()
@@ -193,6 +210,8 @@ def apply_csv(radio, path):
             mem = radio.get_memory(number)
             mem.extra["txLock"].value = 1
             radio.set_memory(mem)
+        if scan_list:
+            set_scan_list(radio, number, scan_list, list_name)
         changed.append(f"{number:4d} {mem.name:<10} {mem.freq / 1e6:11.5f} MHz {mem.mode}")
     return changed, problems
 
@@ -205,6 +224,9 @@ def main():
     p = sub.add_parser("import", help="add or replace channels from a CHIRP CSV and upload")
     p.add_argument("csv", type=Path)
     p.add_argument("--dry-run", action="store_true", help="show what would change; write nothing")
+    p.add_argument("--scan-list", type=int, choices=range(1, 25), metavar="1-24",
+                   help="put the imported channels in this scan list")
+    p.add_argument("--list-name", help="up to 3 letters for that scan list, for example AIR")
     p = sub.add_parser("export", help="save the radio's channels as a CHIRP CSV")
     p.add_argument("csv", type=Path)
     p = sub.add_parser("download", help="save the radio as a CHIRP image (.img)")
@@ -248,7 +270,7 @@ def main():
         saved = args.csv.with_name(f"{args.csv.stem}-radio-before-{stamp()}.img")
         if not args.dry_run:
             r.radio.save_mmap(str(saved))
-        changed, problems = apply_csv(r.radio, args.csv)
+        changed, problems = apply_csv(r.radio, args.csv, args.scan_list, args.list_name)
         for line in changed:
             print("  " + line)
         for line in problems:
