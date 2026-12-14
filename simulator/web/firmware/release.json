@@ -1,21 +1,21 @@
 {
   "name": "ClearWave",
-  "version": "0.1.0-beta.13",
-  "notes": "Program memories with CHIRP, scan named lists, customize key holds and LCD contrast, and use Radio Lab for boot images and RF history. Receive only by default. Experimental hardware support. Back up before first setup.",
+  "version": "0.1.0-beta.14",
+  "notes": "CHIRP uploads are plug and play with no key press on the radio, new channels in empty slots no longer stop the import, and a command-line CHIRP tool is included. Receive only by default. Experimental hardware support. Back up before first setup.",
   "build": "Receive only",
   "file": "clearwave-native.bin",
-  "size": 109472,
-  "sha256": "1c44da970d73720c9ce275b21fe68c6e5992f7dc5f63657ff15bf430fb725240",
-  "pages": 428,
-  "padding": 96,
-  "last_address": "0x0801D3FF",
+  "size": 108652,
+  "sha256": "248b1f2988ffd65251818935998bc179ebd7eb46e1dac00d7b20e1ca0634fdb5",
+  "pages": 425,
+  "padding": 148,
+  "last_address": "0x0801D0FF",
   "transmit": {
     "build": "Transmit",
     "file": "clearwave-native-tx.bin",
-    "size": 116780,
-    "sha256": "f732ca8120714f4826a5dfd70a1ff4eb3b5a175caa0d7bde4cd70e2e0bac8734",
-    "pages": 457,
-    "padding": 212,
-    "last_address": "0x0801F0FF"
+    "size": 115872,
+    "sha256": "6dca7553ab78fafd571699a69f1094092b00b165154aa69a9268cc70fa9bf713",
+    "pages": 453,
+    "padding": 96,
+    "last_address": "0x0801ECFF"
   }
 }
